@@ -1,0 +1,57 @@
+# 23Pass Australian Identity Guard — WordPress & WooCommerce Plugin
+
+Official zero-DNS Route Guard middleware and Action Widget plugin for **[23Pass](https://23pass.com.au)** on WordPress and WooCommerce.
+
+## Features
+
+- **Zero DNS changes:** Protects `/wp-admin/*`, `/wp-login.php`, WooCommerce checkout, or any custom route without touching nameservers or reverse-proxying traffic.
+- **Live Dashboard route sync:** Caches `GET /api/v1/policy` in WordPress transients (60 s TTL) with `If-None-Match` (`ETag` / `304`) support and stale-forever outage fallback (`pass23_policy_last_good`).
+- **Sub-millisecond local sessions:** HMAC-SHA256 signed cookies (`v2wp.`) with audience binding, monotonic identity strength enforcement (`lite < standard < strong`), and instant geo-jump / AU VPN ASN revocation.
+- **Cross-CDN geo spoofing defense:** Detects conflicting CDN country headers in `'auto'` mode or pins a single provider via `PASS23_TRUSTED_GEO_PROVIDER`.
+- **Action Widget shortcode:** Drop `[pass23_widget]` into any form and verify `$_POST['23pass_token']` via `pass23_verify_token_remote()`.
+
+## Installation
+
+1. Download `23pass-wordpress.zip` from [GitHub Releases](https://github.com/23Step/23pass-wordpress/releases) (or from your 23Pass Dashboard Quick Start tab).
+2. Upload via **WP Admin → Plugins → Add New → Upload Plugin** and activate, or install via WP-CLI:
+   ```bash
+   wp plugin install 23pass-wordpress.zip --activate
+   ```
+3. Add your keys in `wp-config.php` (never commit `PASS23_SECRET_KEY`):
+   ```php
+   define('PASS23_SITE_KEY', 'pk_live_...');
+   define('PASS23_SECRET_KEY', getenv('PASS23_SECRET_KEY') ?: 'sk_live_...');
+   define('PASS23_AUTH_ORIGIN', 'https://auth.23pass.com.au');
+   // Recommended: pin your CDN/platform geo provider ('cloudflare', 'vercel', 'cloudfront', 'gcp', 'auto', or 'none')
+   define('PASS23_TRUSTED_GEO_PROVIDER', 'cloudflare');
+   ```
+4. Configure your protected routes live in the [23Pass Dashboard](https://app.23pass.com.au).
+
+## Action Widget Verification Example
+
+Place `[pass23_widget]` inside any WordPress or WooCommerce form, then verify on submission:
+
+```php
+add_filter('authenticate', function ($user, $username, $password) {
+    if (empty($_POST['23pass_token'])) {
+        return new WP_Error('pass23_required', 'Please complete 23Pass verification.');
+    }
+    $check = pass23_verify_token_remote(sanitize_text_field($_POST['23pass_token']), '', 'standard');
+    if (empty($check['valid'])) {
+        return new WP_Error('pass23_invalid', '23Pass verification failed.');
+    }
+    return $user;
+}, 25, 3);
+```
+
+## Running Tests
+
+```bash
+php -l 23pass-guard.php
+php tests/Pass23GuardTest.php
+```
+
+## Security & License
+
+- Responsible disclosure: see [SECURITY.md](./SECURITY.md)
+- License: [GPLv2 or later](./LICENSE)
