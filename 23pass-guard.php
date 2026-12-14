@@ -3,7 +3,7 @@
  * Plugin Name: 23Pass Australian Identity Guard
  * Plugin URI: https://github.com/23Step/23pass-wordpress
  * Description: Zero-DNS Route Guard middleware & Action Widget for WordPress and WooCommerce, synced live with the 23Pass Dashboard.
- * Version: 2.0.0
+ * Version: 2.1.0
  * Requires at least: 6.0
  * Requires PHP: 7.4
  * Author: 23Pass
@@ -27,6 +27,9 @@ if (!defined('PASS23_DEV_SESSION_COOKIE_NAME')) {
 }
 if (!defined('PASS23_CALLBACK_PATH')) {
     define('PASS23_CALLBACK_PATH', '/__23pass/callback');
+}
+if (!defined('PASS23_SDK_VERSION')) {
+    define('PASS23_SDK_VERSION', '2.1.0');
 }
 
 function pass23_get_config_value($const_name, $env_name, $default = '') {
@@ -251,7 +254,161 @@ function pass23_parse_positive_int($raw) {
     return null;
 }
 
-function pass23_extract_client_geo($lower_headers, $trusted_geo_provider = 'auto', $allow_dev_headers = false) {
+function pass23_normalize_ip_to_geo_prefix($raw) {
+    if (!is_string($raw)) {
+        return null;
+    }
+    $s = trim($raw);
+    if ($s === '') {
+        return null;
+    }
+    $slash = strpos($s, '/');
+    if ($slash !== false) {
+        $s = trim(substr($s, 0, $slash));
+    }
+    if (strpos($s, '[') === 0) {
+        $close = strpos($s, ']');
+        if ($close !== false) {
+            $s = substr($s, 1, $close - 1);
+        }
+    } elseif (substr_count($s, ':') === 1 && strpos($s, '.') !== false) {
+        $s = substr($s, 0, strpos($s, ':'));
+    }
+    $pct = strpos($s, '%');
+    if ($pct !== false) {
+        $s = substr($s, 0, $pct);
+    }
+
+    $bin = @inet_pton($s);
+    if ($bin === false) {
+        return null;
+    }
+
+    // Unwrap IPv4-mapped IPv6 (::ffff:a.b.c.d)
+    if (strlen($bin) === 16 && substr($bin, 0, 12) === str_repeat(chr(0), 10) . chr(255) . chr(255)) {
+        $bin = substr($bin, 12, 4);
+    }
+
+    if (strlen($bin) === 4) {
+        $b = unpack('C4', $bin);
+        $b1 = $b[1];
+        $b2 = $b[2];
+        $b3 = $b[3];
+        $b4 = $b[4];
+        $is_private = (
+            $b1 === 0 ||
+            $b1 === 10 ||
+            ($b1 === 100 && $b2 >= 64 && $b2 <= 127) ||
+            $b1 === 127 ||
+            ($b1 === 169 && $b2 === 254) ||
+            ($b1 === 172 && $b2 >= 16 && $b2 <= 31) ||
+            ($b1 === 192 && $b2 === 168) ||
+            $b1 >= 224
+        );
+        return [
+            'ip' => $b1 . '.' . $b2 . '.' . $b3 . '.' . $b4,
+            'prefix' => $b1 . '.' . $b2 . '.' . $b3 . '.0/24',
+            'is_private' => $is_private,
+        ];
+    }
+
+    if (strlen($bin) === 16) {
+        $h = unpack('n8', $bin);
+        $is_private = (
+            ($h[1] === 0 && $h[2] === 0 && $h[3] === 0 && $h[4] === 0 && $h[5] === 0 && $h[6] === 0 && $h[7] === 0 && ($h[8] === 0 || $h[8] === 1)) ||
+            (($h[1] & 0xFE00) === 0xFC00) ||
+            (($h[1] & 0xFFC0) === 0xFE80) ||
+            (($h[1] & 0xFF00) === 0xFF00)
+        );
+        return [
+            'ip' => inet_ntop($bin),
+            'prefix' => dechex($h[1]) . ':' . dechex($h[2]) . ':' . dechex($h[3]) . '::/48',
+            'is_private' => $is_private,
+        ];
+    }
+
+    return null;
+}
+
+function pass23_pick_rightmost_public_from_chain($header_val) {
+    if (!is_string($header_val) || trim($header_val) === '') {
+        return null;
+    }
+    $parts = array_reverse(explode(',', $header_val));
+    $fallback = null;
+    foreach ($parts as $part) {
+        $parsed = pass23_normalize_ip_to_geo_prefix($part);
+        if ($parsed === null) {
+            continue;
+        }
+        if (!$parsed['is_private']) {
+            return $parsed;
+        }
+        if ($fallback === null) {
+            $fallback = $parsed;
+        }
+    }
+    return $fallback;
+}
+
+function pass23_resolve_trusted_client_ip($lower_headers, $peer_ip, $trusted_geo_provider = 'auto') {
+    $provider = strtolower(trim((string) $trusted_geo_provider));
+    if ($provider === '') {
+        $provider = 'auto';
+    }
+    $parsed_peer = pass23_normalize_ip_to_geo_prefix($peer_ip);
+
+    if ($provider === 'cloudflare') {
+        $cf = pass23_normalize_ip_to_geo_prefix($lower_headers['cf-connecting-ip'] ?? null);
+        if ($cf !== null) return $cf;
+        if ($parsed_peer !== null) return $parsed_peer;
+        $real = pass23_normalize_ip_to_geo_prefix($lower_headers['x-real-ip'] ?? null);
+        return $real !== null ? $real : pass23_pick_rightmost_public_from_chain($lower_headers['x-forwarded-for'] ?? null);
+    }
+    if ($provider === 'vercel') {
+        $vff = pass23_pick_rightmost_public_from_chain($lower_headers['x-vercel-forwarded-for'] ?? null);
+        if ($vff !== null) return $vff;
+        $real = pass23_normalize_ip_to_geo_prefix($lower_headers['x-real-ip'] ?? null);
+        if ($real !== null) return $real;
+        $xff = pass23_pick_rightmost_public_from_chain($lower_headers['x-forwarded-for'] ?? null);
+        return $xff !== null ? $xff : $parsed_peer;
+    }
+    if ($provider === 'cloudfront') {
+        $cfv = pass23_normalize_ip_to_geo_prefix($lower_headers['cloudfront-viewer-address'] ?? null);
+        if ($cfv !== null) return $cfv;
+        $xff = pass23_pick_rightmost_public_from_chain($lower_headers['x-forwarded-for'] ?? null);
+        return $xff !== null ? $xff : $parsed_peer;
+    }
+    if ($provider === 'gcp') {
+        $xff = pass23_pick_rightmost_public_from_chain($lower_headers['x-forwarded-for'] ?? null);
+        if ($xff !== null) return $xff;
+        $real = pass23_normalize_ip_to_geo_prefix($lower_headers['x-real-ip'] ?? null);
+        return $real !== null ? $real : $parsed_peer;
+    }
+
+    if ($parsed_peer !== null) {
+        if (!$parsed_peer['is_private']) {
+            return $parsed_peer;
+        }
+        $xff = pass23_pick_rightmost_public_from_chain($lower_headers['x-forwarded-for'] ?? null);
+        if ($xff !== null && !$xff['is_private']) {
+            return $xff;
+        }
+        $real = pass23_normalize_ip_to_geo_prefix($lower_headers['x-real-ip'] ?? null);
+        if ($real !== null && !$real['is_private']) {
+            return $real;
+        }
+        return $parsed_peer;
+    }
+
+    $cf = pass23_normalize_ip_to_geo_prefix($lower_headers['cf-connecting-ip'] ?? null);
+    if ($cf !== null) return $cf;
+    $real = pass23_normalize_ip_to_geo_prefix($lower_headers['x-real-ip'] ?? null);
+    if ($real !== null) return $real;
+    return pass23_pick_rightmost_public_from_chain($lower_headers['x-forwarded-for'] ?? null);
+}
+
+function pass23_extract_client_geo($lower_headers, $trusted_geo_provider = 'auto', $allow_dev_headers = false, $peer_ip = null) {
     $provider = strtolower(trim((string) $trusted_geo_provider));
     if ($provider === '') {
         $provider = 'auto';
@@ -265,7 +422,7 @@ function pass23_extract_client_geo($lower_headers, $trusted_geo_provider = 'auto
 
     if ($dev_country !== null) {
         $country = $dev_country;
-    } elseif ($provider === 'none') {
+    } elseif ($provider === 'none' || $provider === 'edge') {
         $country = 'XX';
     } else {
         if ($provider === 'cloudflare') {
@@ -315,7 +472,7 @@ function pass23_extract_client_geo($lower_headers, $trusted_geo_provider = 'auto
         : null;
     if ($dev_asn !== null) {
         $asns[] = $dev_asn;
-    } elseif ($provider !== 'none') {
+    } elseif ($provider !== 'none' && $provider !== 'edge') {
         if ($provider === 'cloudflare') {
             $asn_headers = ['x-23pass-cf-asn'];
         } elseif (in_array($provider, ['vercel', 'cloudfront', 'gcp'], true)) {
@@ -331,24 +488,19 @@ function pass23_extract_client_geo($lower_headers, $trusted_geo_provider = 'auto
         }
     }
 
-    $client_ip = null;
-    if (!empty($lower_headers['cf-connecting-ip'])) {
-        $client_ip = trim((string) $lower_headers['cf-connecting-ip']);
-    } elseif (!empty($lower_headers['x-real-ip'])) {
-        $client_ip = trim((string) $lower_headers['x-real-ip']);
-    } elseif (!empty($lower_headers['x-forwarded-for'])) {
-        $xff_parts = explode(',', (string) $lower_headers['x-forwarded-for']);
-        $client_ip = trim($xff_parts[0]);
-    } elseif (!empty($lower_headers['remote-addr'])) {
-        $client_ip = trim((string) $lower_headers['remote-addr']);
-    }
+    $effective_peer = $peer_ip !== null && $peer_ip !== ''
+        ? (string) $peer_ip
+        : (isset($lower_headers['remote-addr']) ? (string) $lower_headers['remote-addr'] : null);
+    $client_ip_info = pass23_resolve_trusted_client_ip($lower_headers, $effective_peer, $provider);
 
     return [
         'country' => $country,
         'asn' => !empty($asns) ? $asns[0] : null,
         'asns' => $asns,
         'geo_conflict' => $geo_conflict,
-        'client_ip' => $client_ip,
+        'client_ip' => $client_ip_info !== null ? $client_ip_info['ip'] : null,
+        'client_ip_info' => $client_ip_info,
+        'used_dev_header' => ($dev_country !== null || $dev_asn !== null),
     ];
 }
 
@@ -457,7 +609,98 @@ function pass23_verify_cookie_value($raw_cookie, $secret, $expected_host, $now =
  * - ['action' => 'allow', 'context' => [...]]
  * - ['action' => 'respond', 'status' => int, 'headers' => [...], 'body' => string, 'cookie' => array|null]
  */
-function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = null) {
+function pass23_handle_signed_probe($lower_headers, $policy, $config, $now) {
+    $probe_header = trim((string) ($lower_headers['x-23pass-probe'] ?? ''));
+    $secret_key = (string) ($config['secret_key'] ?? '');
+    if ($probe_header === '' || $secret_key === '') {
+        return null;
+    }
+    $parts = explode('.', $probe_header);
+    if (count($parts) !== 4 || $parts[0] !== 'v1') {
+        return null;
+    }
+    $ts_raw = $parts[1];
+    $nonce = $parts[2];
+    $sig_raw = $parts[3];
+    if (
+        !preg_match('/^\d{9,12}$/', $ts_raw) ||
+        !preg_match('/^[A-Za-z0-9_-]{16,64}$/', $nonce) ||
+        !preg_match('/^[A-Za-z0-9_-]{32,64}$/', $sig_raw)
+    ) {
+        return null;
+    }
+    $ts_sec = (int) $ts_raw;
+    if (abs(((int) $now) - $ts_sec) > 300) {
+        return null;
+    }
+    $expected_req_sig = rtrim(
+        strtr(
+            base64_encode(hash_hmac('sha256', '23pass-probe:v1:req:' . $ts_sec . ':' . $nonce, $secret_key, true)),
+            '+/',
+            '-_'
+        ),
+        '='
+    );
+    if (!hash_equals($expected_req_sig, $sig_raw)) {
+        return null;
+    }
+
+    $has_policy = is_array($policy);
+    $site_key = (string) ($config['site_key'] ?? '');
+    $mode = $has_policy ? (string) ($policy['mode'] ?? 'enforce') : 'unknown';
+    $policy_etag = (string) ($config['policy_etag'] ?? '');
+    $proof = rtrim(
+        strtr(
+            base64_encode(
+                hash_hmac(
+                    'sha256',
+                    '23pass-probe:v1:res:' . $ts_sec . ':' . $nonce . ':' . $site_key . ':' . $mode . ':' . $policy_etag,
+                    $secret_key,
+                    true
+                )
+            ),
+            '+/',
+            '-_'
+        ),
+        '='
+    );
+
+    $routes = ($has_policy && isset($policy['protected_routes']) && is_array($policy['protected_routes']))
+        ? $policy['protected_routes']
+        : [];
+
+    return [
+        'action' => 'respond',
+        'status' => 200,
+        'headers' => [
+            'Content-Type' => 'application/json',
+            'Cache-Control' => 'no-store',
+        ],
+        'body' => json_encode([
+            'ok' => true,
+            'probe_version' => 1,
+            'nonce' => $nonce,
+            'sdk' => '23pass-wordpress',
+            'sdk_version' => PASS23_SDK_VERSION,
+            'site_key' => $site_key,
+            'hostname' => $has_policy ? (string) ($policy['hostname'] ?? '') : '',
+            'status' => $has_policy ? (string) ($policy['status'] ?? 'active') : 'policy_unavailable',
+            'mode' => $mode,
+            'route_strategy' => $has_policy ? ($policy['route_strategy'] ?? null) : null,
+            'protected_routes_count' => count($routes),
+            'gate_policy' => $has_policy ? ($policy['gate_policy'] ?? null) : null,
+            'policy_etag' => $policy_etag !== '' ? $policy_etag : null,
+            'policy_synced' => $has_policy,
+            'local_only' => false,
+            'trusted_geo_provider' => (string) ($config['trusted_geo_provider'] ?? 'auto'),
+            'geo_lookup_enabled' => $has_policy && !empty($policy['geo_token']),
+            'proof' => $proof,
+        ]),
+        'cookie' => null,
+    ];
+}
+
+function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = null, $geo_lookup_fn = null) {
     $method = strtoupper((string) ($request['method'] ?? 'GET'));
     $path = (string) ($request['path'] ?? '/');
     $query_string = (string) ($request['query_string'] ?? '');
@@ -468,6 +711,7 @@ function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = 
     $post_params = is_array($request['post'] ?? null) ? $request['post'] : [];
     $query_params = is_array($request['query'] ?? null) ? $request['query'] : [];
     $raw_body = (string) ($request['body'] ?? '');
+    $peer_ip = isset($request['peer_ip']) ? (string) $request['peer_ip'] : null;
 
     $lower_headers = [];
     foreach ($raw_headers as $k => $v) {
@@ -487,7 +731,16 @@ function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = 
         ? (bool) $config['fail_open']
         : !empty($policy['fail_open']);
 
-    $geo = pass23_extract_client_geo($lower_headers, $trusted_geo_provider, $allow_dev_headers);
+    $geo = pass23_extract_client_geo($lower_headers, $trusted_geo_provider, $allow_dev_headers, $peer_ip);
+    $canonical = pass23_canonicalize_pathname($path);
+
+    // 0. Authenticated 23Pass integration probe (unauthenticated/invalid probes silently fall through)
+    if ($method === 'GET' && $canonical === PASS23_CALLBACK_PATH) {
+        $probe_res = pass23_handle_signed_probe($lower_headers, $policy, $config, $now);
+        if (is_array($probe_res)) {
+            return $probe_res;
+        }
+    }
 
     if (!is_array($policy)) {
         if ($fail_open) {
@@ -535,7 +788,6 @@ function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = 
         $expected_host,
         $trust_forwarded_host
     );
-    $canonical = pass23_canonicalize_pathname($path);
 
     // 1. Dedicated callback redemption (`/__23pass/callback`)
     if ($canonical === PASS23_CALLBACK_PATH) {
@@ -728,20 +980,68 @@ function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = 
         'standard'
     );
 
+    $provider_norm = strtolower(trim($trusted_geo_provider));
+    if ($provider_norm === '') {
+        $provider_norm = 'auto';
+    }
+    $resolved_country = $geo['country'];
+    $resolved_geo_conflict = $geo['geo_conflict'];
+    $resolved_asns = $geo['asns'];
+    $edge_is_au_vpn = false;
+    $block_au_vpns = array_key_exists('block_au_vpns', $policy) ? (bool) $policy['block_au_vpns'] : true;
+    $geo_token = trim((string) ($policy['geo_token'] ?? ''));
+    $geo_lookup_enabled = !isset($config['geo_lookup']) || !empty($config['geo_lookup']);
+    $is_pinned_cdn = in_array($provider_norm, ['cloudflare', 'vercel', 'cloudfront', 'gcp'], true);
+    $ip_info = $geo['client_ip_info'];
+    $public_prefix = (is_array($ip_info) && empty($ip_info['is_private'])) ? (string) $ip_info['prefix'] : null;
+
+    $needs_edge_lookup = (
+        $geo_lookup_enabled &&
+        is_callable($geo_lookup_fn) &&
+        $geo_token !== '' &&
+        empty($geo['used_dev_header']) &&
+        $provider_norm !== 'none' &&
+        $public_prefix !== null &&
+        (
+            $provider_norm === 'edge' ||
+            $provider_norm === 'auto' ||
+            ($is_pinned_cdn && $resolved_country === 'AU' && $block_au_vpns && empty($resolved_asns))
+        )
+    );
+
+    if ($needs_edge_lookup) {
+        $lookup_origin = rtrim((string) ($policy['auth_origin'] ?? $auth_origin), '/');
+        $edge_hit = call_user_func($geo_lookup_fn, $public_prefix, $geo_token, $lookup_origin);
+        if (is_array($edge_hit)) {
+            $edge_country = pass23_read_valid_iso_country($edge_hit['country'] ?? null);
+            $edge_asn = pass23_parse_positive_int($edge_hit['asn'] ?? null);
+            if ($provider_norm === 'edge' || $provider_norm === 'auto') {
+                $resolved_country = $edge_country !== null ? $edge_country : 'XX';
+                $resolved_geo_conflict = false;
+                $resolved_asns = [];
+            }
+            if ($edge_asn !== null && !in_array($edge_asn, $resolved_asns, true)) {
+                $resolved_asns[] = $edge_asn;
+            }
+            $edge_is_au_vpn = !empty($edge_hit['is_au_vpn']);
+        } elseif ($provider_norm === 'edge' || ($provider_norm === 'auto' && !$fail_open)) {
+            $resolved_country = 'XX';
+        }
+    }
+
     $au_vpn_asns = [];
     foreach ((array) ($policy['au_vpn_asns'] ?? []) as $vpn_asn) {
         $au_vpn_asns[(int) $vpn_asn] = true;
     }
     $matched_vpn_asn = null;
-    foreach ($geo['asns'] as $candidate_asn) {
+    foreach ($resolved_asns as $candidate_asn) {
         if (isset($au_vpn_asns[(int) $candidate_asn])) {
             $matched_vpn_asn = (int) $candidate_asn;
             break;
         }
     }
-    $effective_asn = $matched_vpn_asn !== null ? $matched_vpn_asn : $geo['asn'];
-    $block_au_vpns = array_key_exists('block_au_vpns', $policy) ? (bool) $policy['block_au_vpns'] : true;
-    $is_au_vpn = $geo['country'] === 'AU' && $block_au_vpns && $matched_vpn_asn !== null;
+    $effective_asn = $matched_vpn_asn !== null ? $matched_vpn_asn : (!empty($resolved_asns) ? $resolved_asns[0] : null);
+    $is_au_vpn = $resolved_country === 'AU' && $block_au_vpns && ($edge_is_au_vpn || $matched_vpn_asn !== null);
 
     // 4. Local signed session cookie (<0.1 ms) with geo-jump revocation & monotonic strength enforcement
     $raw_cookie = (string) ($cookies[PASS23_SESSION_COOKIE_NAME] ?? ($cookies[PASS23_DEV_SESSION_COOKIE_NAME] ?? ''));
@@ -749,8 +1049,8 @@ function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = 
         $claims = pass23_verify_cookie_value($raw_cookie, $cookie_secret, $expected_host, $now);
         if (is_array($claims)) {
             $jumped = (($claims['country'] ?? '') === 'AU') && (
-                $geo['geo_conflict'] ||
-                ($geo['country'] !== 'XX' && $geo['country'] !== 'AU') ||
+                $resolved_geo_conflict ||
+                ($resolved_country !== 'XX' && $resolved_country !== 'AU') ||
                 $is_au_vpn
             );
             $claim_strength = pass23_infer_claim_strength($claims['strength'] ?? null, $claims['lane'] ?? null);
@@ -773,7 +1073,7 @@ function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = 
     }
 
     // 5. Domestic Australian residential fast-path
-    if ($gate_policy === 'foreign_only' && !$geo['geo_conflict'] && $geo['country'] === 'AU' && !$is_au_vpn) {
+    if ($gate_policy === 'foreign_only' && !$resolved_geo_conflict && $resolved_country === 'AU' && !$is_au_vpn) {
         return [
             'action' => 'allow',
             'context' => [
@@ -793,8 +1093,8 @@ function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = 
             'context' => [
                 'verified' => false,
                 'decision' => 'monitor_would_gate',
-                'country' => $geo['country'],
-                'asn' => $geo['asn'],
+                'country' => $resolved_country,
+                'asn' => $effective_asn,
                 'route' => $route_label,
             ],
         ];
@@ -807,8 +1107,8 @@ function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = 
         'return_to' => $full_url,
         'site_key' => (string) ($policy['site_key'] ?? $site_key),
     ];
-    if ($geo['country'] !== '' && $geo['country'] !== 'XX') {
-        $verify_params['country'] = $geo['country'];
+    if ($resolved_country !== '' && $resolved_country !== 'XX') {
+        $verify_params['country'] = $resolved_country;
     }
     $verify_params['reason'] = $is_au_vpn
         ? 'au_vpn'
@@ -859,6 +1159,39 @@ function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = 
 // WordPress Runtime Integration
 // =========================================================================
 
+function pass23_lookup_edge_geo_cached($prefix, $geo_token, $auth_origin) {
+    if (!is_string($prefix) || $prefix === '' || !is_string($geo_token) || $geo_token === '') {
+        return null;
+    }
+    $cache_key = 'pass23_geo_' . substr(hash('sha256', $prefix), 0, 20);
+    if (function_exists('get_transient')) {
+        $cached = get_transient($cache_key);
+        if (is_array($cached) && isset($cached['country'])) {
+            return $cached;
+        }
+    }
+    $res = wp_remote_post(rtrim((string) $auth_origin, '/') . '/api/v1/geo', [
+        'timeout' => 0.8,
+        'headers' => [
+            'Authorization' => 'Bearer ' . $geo_token,
+            'Content-Type' => 'application/json',
+            'Accept' => 'application/json',
+        ],
+        'body' => wp_json_encode(['prefix' => $prefix]),
+    ]);
+    if (is_wp_error($res) || (int) wp_remote_retrieve_response_code($res) !== 200) {
+        return null;
+    }
+    $decoded = json_decode(wp_remote_retrieve_body($res), true);
+    if (!is_array($decoded) || empty($decoded['country'])) {
+        return null;
+    }
+    if (function_exists('set_transient')) {
+        set_transient($cache_key, $decoded, 900);
+    }
+    return $decoded;
+}
+
 function pass23_verify_token_remote($token, $expected_hostname = '', $required_strength = null) {
     $secret = pass23_get_secret_key();
     if ($secret === '' || !is_string($token) || trim($token) === '') {
@@ -902,6 +1235,7 @@ function pass23_fetch_policy_cached() {
     $headers = [
         'Authorization' => 'Bearer ' . $secret,
         'Accept' => 'application/json',
+        'X-23Pass-SDK' => '23pass-wordpress/' . PASS23_SDK_VERSION,
     ];
     $last_etag = get_option('pass23_policy_etag', '');
     if (is_string($last_etag) && $last_etag !== '') {
@@ -993,6 +1327,7 @@ function pass23_wp_handle_request() {
             'post' => $_POST,
             'query' => $_GET,
             'body' => $raw_body,
+            'peer_ip' => (string) ($_SERVER['REMOTE_ADDR'] ?? ''),
         ],
         $policy,
         [
@@ -1005,8 +1340,10 @@ function pass23_wp_handle_request() {
             'trusted_geo_provider' => (string) pass23_get_config_value('PASS23_TRUSTED_GEO_PROVIDER', 'PASS23_TRUSTED_GEO_PROVIDER', 'auto'),
             'trust_forwarded_host' => (bool) pass23_get_config_value('PASS23_TRUST_FORWARDED_HOST', 'PASS23_TRUST_FORWARDED_HOST', false),
             'allow_insecure_local_cookie' => (bool) pass23_get_config_value('PASS23_ALLOW_INSECURE_LOCAL_COOKIE', 'PASS23_ALLOW_INSECURE_LOCAL_COOKIE', false),
+            'policy_etag' => (string) get_option('pass23_policy_etag', ''),
         ],
-        'pass23_verify_token_remote'
+        'pass23_verify_token_remote',
+        'pass23_lookup_edge_geo_cached'
     );
 
     if ($outcome['action'] === 'allow') {

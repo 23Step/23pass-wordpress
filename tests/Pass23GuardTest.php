@@ -223,4 +223,84 @@ $spoofed = pass23_evaluate_request([
 assert_true(strpos($spoofed['headers']['Location'], 'evil.attacker.example') === false, 'spoofed host ignored');
 assert_true(strpos($spoofed['headers']['Location'], 'shop.example.com.au') !== false, 'canonical host preserved');
 
-echo "All 12 WordPress 23Pass Guard test groups passed!\n";
+// 13. Edge /api/v1/geo lookup defeats forged CF-IPCountry: AU and catches AU VPN on pinned Vercel
+$policy_with_geo = array_merge($policy, ['geo_token' => 'g1.eyJzayI6InBrX2xpdmVfd3AifQ.wp-test-sig-123456']);
+$geo_calls = [];
+$geo_lookup = function ($prefix, $token, $origin) use (&$geo_calls) {
+    $geo_calls[] = [$prefix, $token, $origin];
+    if ($prefix === '1.128.42.0/24') {
+        return ['prefix' => $prefix, 'country' => 'AU', 'asn' => 1221, 'is_au_vpn' => false];
+    }
+    if ($prefix === '45.134.212.0/24') {
+        return ['prefix' => $prefix, 'country' => 'AU', 'asn' => 9009, 'is_au_vpn' => true];
+    }
+    if ($prefix === '8.8.8.0/24') {
+        return ['prefix' => $prefix, 'country' => 'US', 'asn' => 15169, 'is_au_vpn' => false];
+    }
+    return ['prefix' => $prefix, 'country' => 'XX', 'asn' => null, 'is_au_vpn' => false];
+};
+
+$spoof_origin = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/checkout/cart',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'peer_ip' => '::ffff:8.8.8.8',
+    'headers' => ['CF-IPCountry' => 'AU', 'CF-Connecting-IP' => '1.128.42.10', 'Accept' => 'text/html'],
+], $policy_with_geo, $config, null, $geo_lookup);
+assert_same('respond', $spoof_origin['action'], 'forged CF-IPCountry overridden by edge geo');
+assert_same(302, $spoof_origin['status'], 'forged CF-IPCountry redirected');
+assert_same('8.8.8.0/24', $geo_calls[0][0], 'edge geo queried real peer /24 prefix');
+
+$au_bare = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/checkout/cart',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'peer_ip' => '1.128.42.99',
+    'headers' => ['Accept' => 'text/html'],
+], $policy_with_geo, $config, null, $geo_lookup);
+assert_same('allow', $au_bare['action'], 'genuine AU bare server allowed');
+assert_same('domestic_fastpath', $au_bare['context']['decision'], 'genuine AU fastpath');
+assert_same(1221, $au_bare['context']['asn'], 'genuine AU ASN populated');
+
+$vercel_vpn = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/checkout/cart',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['X-Vercel-IP-Country' => 'AU', 'X-Vercel-Forwarded-For' => '45.134.212.5', 'Accept' => 'text/html'],
+], $policy_with_geo, array_merge($config, ['trusted_geo_provider' => 'vercel']), null, $geo_lookup);
+assert_same('respond', $vercel_vpn['action'], 'Vercel AU VPN caught by edge geo enrichment');
+assert_true(strpos($vercel_vpn['headers']['Location'], 'reason=au_vpn') !== false, 'Vercel AU VPN reason');
+
+// 14. Signed integration probe on /__23pass/callback (valid returns 200 proof, forged falls through)
+$probe_now = 1760000000;
+$probe_nonce = 'wp_probe_nonce_1234567890';
+$probe_sig = rtrim(strtr(base64_encode(hash_hmac('sha256', '23pass-probe:v1:req:' . $probe_now . ':' . $probe_nonce, $config['secret_key'], true)), '+/', '-_'), '=');
+$probe_ok = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/__23pass/callback',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['X-23Pass-Probe' => 'v1.' . $probe_now . '.' . $probe_nonce . '.' . $probe_sig],
+], $policy, array_merge($config, ['now' => $probe_now, 'policy_etag' => '"wp-etag-1"']));
+assert_same('respond', $probe_ok['action'], 'signed probe responded');
+assert_same(200, $probe_ok['status'], 'signed probe HTTP 200');
+$probe_body = json_decode($probe_ok['body'], true);
+assert_same(true, $probe_body['ok'], 'signed probe ok');
+assert_same('23pass-wordpress', $probe_body['sdk'], 'signed probe sdk name');
+$expected_wp_proof = rtrim(strtr(base64_encode(hash_hmac('sha256', '23pass-probe:v1:res:' . $probe_now . ':' . $probe_nonce . ':' . $config['site_key'] . ':enforce:"wp-etag-1"', $config['secret_key'], true)), '+/', '-_'), '=');
+assert_same($expected_wp_proof, $probe_body['proof'], 'signed probe HMAC proof matches');
+
+$forged_sig = rtrim(strtr(base64_encode(hash_hmac('sha256', '23pass-probe:v1:req:' . $probe_now . ':' . $probe_nonce, 'wrong-secret', true)), '+/', '-_'), '=');
+$probe_bad = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/__23pass/callback',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['X-23Pass-Probe' => 'v1.' . $probe_now . '.' . $probe_nonce . '.' . $forged_sig],
+], $policy, array_merge($config, ['now' => $probe_now]));
+assert_same(400, $probe_bad['status'], 'forged probe falls through to 400 callback');
+
+echo "All 14 WordPress 23Pass Guard test groups passed!\n";
