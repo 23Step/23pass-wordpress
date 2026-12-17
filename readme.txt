@@ -4,7 +4,7 @@ Tags: security, australia, identity, passkey, woocommerce
 Requires at least: 6.0
 Tested up to: 6.7
 Requires PHP: 7.4
-Stable tag: 2.1.0
+Stable tag: 2.2.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -15,8 +15,9 @@ Zero-DNS Route Guard middleware and Action Widget for WordPress and WooCommerce,
 Protect `/wp-admin`, `/wp-login.php`, WooCommerce checkout, or any custom route with verified Australian human identity — with zero DNS changes and zero reverse-proxy cutover.
 
 * **Route Guard:** Live ETag policy sync every 60 seconds with stale-forever outage fallback.
-* **Sub-millisecond local sessions:** HMAC-SHA256 signed cookies (`v2wp.`) verified locally with instant geo-jump & AU VPN ASN revocation.
+* **Sub-millisecond local sessions:** Post-quantum-safe `AES-256-GCM` sealed cookies (`v3wp.`) verified locally with instant geo-jump & AU VPN ASN revocation.
 * **Action Widget shortcode:** Drop `[pass23_widget]` into any form and verify `$_POST['23pass_token']` using `pass23_verify_token_remote()`.
+* **23Pass Login (OIDC + PKCE):** Drop `[pass23_login_button]` onto login pages and use `pass23_generate_pkce_pair()`, `pass23_build_login_url()`, `pass23_exchange_login_code()`, and `pass23_fetch_login_userinfo()`.
 
 == Installation ==
 
@@ -33,6 +34,14 @@ define('PASS23_TRUSTED_GEO_PROVIDER', 'cloudflare');
 3. Manage protected routes (`/wp-admin/*`, `/wp-login.php`, `/checkout/*`) live in your 23Pass Dashboard.
 
 == Changelog ==
+
+= 2.2.0 =
+* Added **23Pass Login** (`"Continue with 23Pass"` OIDC + PKCE `S256`) helpers (`pass23_generate_pkce_pair`, `pass23_build_login_url`, `pass23_exchange_login_code`, `pass23_fetch_login_userinfo`) and `[pass23_login_button]` shortcode.
+* Migrated default auth origin to `https://auth.23pass.com`.
+* Hardened session cookies with 256-bit HKDF-derived `AES-256-GCM` sealing (`v3wp.`), cookie login CSRF defense, dev-cookie gating, audience isolation, 120 s handoff TTL, geo-bound session cookies, scoped session revocation on profile clear, `0`-day action-only session TTL, configurable age checks (`18+` / custom + `+ID`), and 1-time admin break-glass links.
+
+= 2.1.0 =
+* Added privacy-preserving `/24` & `/48` edge geo subnet caching, HMAC-SHA256 signed integration probe support, and `X-23Pass-SDK` telemetry headers.
 
 = 2.0.0 =
 * Full Route Guard enforcement engine with live ETag policy sync, pathname canonicalization, CIDR IP allowlist, cross-CDN geo spoofing defense, AU VPN ASN detection, geo-jump cookie revocation, monotonic identity strength enforcement (`lite < standard < strong`), and `[pass23_widget]` Action Widget shortcode.

@@ -2,8 +2,8 @@
 /**
  * Plugin Name: 23Pass Australian Identity Guard
  * Plugin URI: https://github.com/23Step/23pass-wordpress
- * Description: Zero-DNS Route Guard middleware & Action Widget for WordPress and WooCommerce, synced live with the 23Pass Dashboard.
- * Version: 2.1.0
+ * Description: Zero-DNS Route Guard middleware, Action Widget & 23Pass Login (OIDC + PKCE) for WordPress and WooCommerce, synced live with the 23Pass Dashboard.
+ * Version: 2.2.0
  * Requires at least: 6.0
  * Requires PHP: 7.4
  * Author: 23Pass
@@ -17,7 +17,7 @@ if (!defined('ABSPATH') && !defined('PASS23_TESTING')) {
 }
 
 if (!defined('PASS23_DEFAULT_AUTH_ORIGIN')) {
-    define('PASS23_DEFAULT_AUTH_ORIGIN', 'https://auth.23pass.com.au');
+    define('PASS23_DEFAULT_AUTH_ORIGIN', 'https://auth.23pass.com');
 }
 if (!defined('PASS23_SESSION_COOKIE_NAME')) {
     define('PASS23_SESSION_COOKIE_NAME', '__Host-23pass_session');
@@ -29,7 +29,16 @@ if (!defined('PASS23_CALLBACK_PATH')) {
     define('PASS23_CALLBACK_PATH', '/__23pass/callback');
 }
 if (!defined('PASS23_SDK_VERSION')) {
-    define('PASS23_SDK_VERSION', '2.1.0');
+    define('PASS23_SDK_VERSION', '2.2.0');
+}
+if (!defined('PASS23_DEFAULT_ACTION_SESSION_TTL_SECONDS')) {
+    define('PASS23_DEFAULT_ACTION_SESSION_TTL_SECONDS', 900);
+}
+if (!defined('PASS23_MIN_ACTION_SESSION_TTL_SECONDS')) {
+    define('PASS23_MIN_ACTION_SESSION_TTL_SECONDS', 60);
+}
+if (!defined('PASS23_MAX_ACTION_SESSION_TTL_SECONDS')) {
+    define('PASS23_MAX_ACTION_SESSION_TTL_SECONDS', 3600);
 }
 
 function pass23_get_config_value($const_name, $env_name, $default = '') {
@@ -197,6 +206,10 @@ function pass23_is_interactive_lane($lane) {
         ['default_id_sms', 'default_id_bank', 'lite_sms', 'lite_bank', 'strong_id_sms_bank'],
         true
     );
+}
+
+function pass23_is_break_glass_lane($lane) {
+    return $lane === 'break_glass_id' || $lane === 'break_glass_unverified';
 }
 
 function pass23_is_lite_lane($lane) {
@@ -555,10 +568,55 @@ function pass23_resolve_effective_scheme_and_host(
     return [$eff_scheme, $eff_host];
 }
 
+function pass23_wp_aes_gcm_available() {
+    if (
+        !function_exists('openssl_encrypt') ||
+        !function_exists('openssl_decrypt') ||
+        !function_exists('openssl_get_cipher_methods')
+    ) {
+        return false;
+    }
+    static $supported = null;
+    if ($supported === null) {
+        $methods = openssl_get_cipher_methods(true);
+        $supported = is_array($methods) && in_array('aes-256-gcm', array_map('strtolower', $methods), true);
+    }
+    return $supported;
+}
+
+function pass23_derive_cookie_key($secret, $hostname) {
+    $aud = pass23_normalize_hostname((string) $hostname);
+    $info = '23pass:wp-session:v3:' . $aud;
+    $salt = '23pass-pqc-wp-session-v3';
+    if (function_exists('hash_hkdf')) {
+        return hash_hkdf('sha256', (string) $secret, 32, $info, $salt);
+    }
+    // RFC 5869 HKDF-SHA-256 fallback (32 bytes = single HMAC block)
+    $prk = hash_hmac('sha256', (string) $secret, $salt, true);
+    return hash_hmac('sha256', $info . chr(1), $prk, true);
+}
+
 function pass23_sign_cookie_value($claims, $secret) {
     $json = json_encode($claims, JSON_UNESCAPED_SLASHES);
+    if (!is_string($json)) {
+        return '';
+    }
+    $aud = pass23_normalize_hostname((string) ($claims['aud'] ?? ''));
+    if (pass23_wp_aes_gcm_available()) {
+        $key = pass23_derive_cookie_key($secret, $aud);
+        $iv = random_bytes(12);
+        $tag = '';
+        $aad = 'v3wp:' . $aud;
+        $ciphertext = openssl_encrypt($json, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag, $aad, 16);
+        if ($ciphertext !== false && strlen($tag) === 16) {
+            $iv_b64 = rtrim(strtr(base64_encode($iv), '+/', '-_'), '=');
+            $ct_b64 = rtrim(strtr(base64_encode($ciphertext . $tag), '+/', '-_'), '=');
+            return 'v3wp.' . $iv_b64 . '.' . $ct_b64;
+        }
+    }
     $payload_b64 = rtrim(strtr(base64_encode($json), '+/', '-_'), '=');
-    $sig = hash_hmac('sha256', $payload_b64, (string) $secret);
+    $key = pass23_derive_cookie_key($secret, $aud);
+    $sig = hash_hmac('sha256', 'v2wp:' . $aud . ':' . $payload_b64, $key);
     return 'v2wp.' . $payload_b64 . '.' . $sig;
 }
 
@@ -567,17 +625,47 @@ function pass23_verify_cookie_value($raw_cookie, $secret, $expected_host, $now =
         return null;
     }
     $parts = explode('.', $raw_cookie);
-    if (count($parts) !== 3 || $parts[0] !== 'v2wp') {
+    if (count($parts) !== 3) {
         return null;
     }
-    list(, $payload_b64, $sig) = $parts;
-    $expected_sig = hash_hmac('sha256', $payload_b64, (string) $secret);
-    if (!hash_equals($expected_sig, $sig)) {
+    $norm_host = pass23_normalize_hostname($expected_host);
+    $decoded_raw = false;
+
+    if ($parts[0] === 'v3wp') {
+        if (!pass23_wp_aes_gcm_available()) {
+            return null;
+        }
+        list(, $iv_b64, $ct_b64) = $parts;
+        if ($iv_b64 === '' || $ct_b64 === '') {
+            return null;
+        }
+        $iv_padded = $iv_b64 . str_repeat('=', (4 - (strlen($iv_b64) % 4)) % 4);
+        $ct_padded = $ct_b64 . str_repeat('=', (4 - (strlen($ct_b64) % 4)) % 4);
+        $iv = base64_decode(strtr($iv_padded, '-_', '+/'), true);
+        $ct_with_tag = base64_decode(strtr($ct_padded, '-_', '+/'), true);
+        if ($iv === false || $ct_with_tag === false || strlen($iv) !== 12 || strlen($ct_with_tag) < 17) {
+            return null;
+        }
+        $ciphertext = substr($ct_with_tag, 0, -16);
+        $tag = substr($ct_with_tag, -16);
+        $key = pass23_derive_cookie_key($secret, $norm_host);
+        $aad = 'v3wp:' . $norm_host;
+        $decoded_raw = openssl_decrypt($ciphertext, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag, $aad);
+    } elseif ($parts[0] === 'v2wp' && !pass23_wp_aes_gcm_available()) {
+        // Fallback only on minimal PHP hosts without OpenSSL AES-256-GCM (prevents downgrade)
+        list(, $payload_b64, $sig) = $parts;
+        $key = pass23_derive_cookie_key($secret, $norm_host);
+        $expected_sig = hash_hmac('sha256', 'v2wp:' . $norm_host . ':' . $payload_b64, $key);
+        if (!hash_equals($expected_sig, $sig)) {
+            return null;
+        }
+        $padded = $payload_b64 . str_repeat('=', (4 - (strlen($payload_b64) % 4)) % 4);
+        $decoded_raw = base64_decode(strtr($padded, '-_', '+/'), true);
+    } else {
         return null;
     }
-    $padded = $payload_b64 . str_repeat('=', (4 - (strlen($payload_b64) % 4)) % 4);
-    $decoded_raw = base64_decode(strtr($padded, '-_', '+/'), true);
-    if ($decoded_raw === false) {
+
+    if ($decoded_raw === false || !is_string($decoded_raw)) {
         return null;
     }
     $claims = json_decode($decoded_raw, true);
@@ -592,8 +680,17 @@ function pass23_verify_cookie_value($raw_cookie, $secret, $expected_host, $now =
         return null;
     }
     $lane = $claims['lane'] ?? '';
-    if (!pass23_is_interactive_lane($lane)) {
+    if (!pass23_is_interactive_lane($lane) && !pass23_is_break_glass_lane($lane)) {
         return null;
+    }
+    if (pass23_is_break_glass_lane($lane)) {
+        $routes = $claims['allowed_routes'] ?? null;
+        if (!is_array($routes) || empty($routes)) {
+            return null;
+        }
+        if (((int) ($claims['exp'] ?? 0)) - ((int) ($claims['iat'] ?? 0)) > 86460) {
+            return null;
+        }
     }
     $strength = $claims['strength'] ?? null;
     if (pass23_is_lite_lane($lane) && $strength !== null && $strength !== 'lite') {
@@ -843,7 +940,8 @@ function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = 
         }
 
         $lane = (string) ($check['kyc_lane'] ?? '');
-        if (!pass23_is_interactive_lane($lane) || (($check['token_use'] ?? '') === 'sdk_action')) {
+        $is_break_glass = pass23_is_break_glass_lane($lane);
+        if ((!pass23_is_interactive_lane($lane) && !$is_break_glass) || (($check['token_use'] ?? '') === 'sdk_action')) {
             return [
                 'action' => 'respond',
                 'status' => 403,
@@ -856,11 +954,46 @@ function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = 
             ];
         }
 
-        $configured_days = isset($config['session_days']) && $config['session_days'] !== null
+        $bg_max_age = isset($check['session_max_age']) && is_int($check['session_max_age'])
+            ? $check['session_max_age']
+            : null;
+        $bg_allowed_routes = [];
+        if (isset($check['allowed_routes']) && is_array($check['allowed_routes'])) {
+            foreach ($check['allowed_routes'] as $r) {
+                if (is_string($r) && strpos(trim($r), '/') === 0) {
+                    $bg_allowed_routes[] = trim($r);
+                }
+            }
+        }
+        if ($is_break_glass && ($bg_max_age === null || $bg_max_age < 60 || $bg_max_age > 86400 || empty($bg_allowed_routes))) {
+            return [
+                'action' => 'respond',
+                'status' => 403,
+                'headers' => ['Content-Type' => 'application/json', 'Cache-Control' => 'no-store'],
+                'body' => json_encode([
+                    'error' => 'Break-glass handoff token missing valid session_max_age or allowed_routes',
+                    'code' => 'invalid_break_glass_claims',
+                ]),
+                'cookie' => null,
+            ];
+        }
+
+        $raw_configured_days = isset($config['session_days']) && $config['session_days'] !== null
             ? (int) $config['session_days']
             : (int) ($policy['session_ttl_days'] ?? 30);
-        $days = max(1, min(90, $configured_days));
-        $max_age = $days * 86400;
+        $configured_days = max(0, min(90, $raw_configured_days));
+        $is_action_only = !$is_break_glass && $configured_days === 0;
+        $raw_action_ttl = isset($config['action_session_ttl_seconds']) && $config['action_session_ttl_seconds'] !== null
+            ? (int) $config['action_session_ttl_seconds']
+            : PASS23_DEFAULT_ACTION_SESSION_TTL_SECONDS;
+        $action_ttl = max(
+            PASS23_MIN_ACTION_SESSION_TTL_SECONDS,
+            min(PASS23_MAX_ACTION_SESSION_TTL_SECONDS, $raw_action_ttl)
+        );
+        $default_max_age = $is_action_only ? $action_ttl : (max(1, $configured_days) * 86400);
+        $max_age = $is_break_glass
+            ? max(60, min(86400, $bg_max_age))
+            : ($bg_max_age !== null && $bg_max_age >= 60 ? min($default_max_age, $bg_max_age) : $default_max_age);
         $exp = $now + $max_age;
 
         $session_strength = pass23_is_lite_lane($lane)
@@ -869,17 +1002,94 @@ function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = 
                 ? 'strong'
                 : pass23_normalize_strength($check['kyc_strength'] ?? null, 'standard'));
 
-        $sealed = pass23_sign_cookie_value(
-            [
-                'sub' => (string) ($check['user_id'] ?? 'verified'),
-                'aud' => $expected_host,
-                'country' => (string) ($check['country'] ?? 'AU'),
-                'lane' => $lane,
-                'strength' => $session_strength,
-                'exp' => $exp,
-            ],
-            $cookie_secret
-        );
+        $cb_provider_norm = strtolower(trim($trusted_geo_provider));
+        if ($cb_provider_norm === '') {
+            $cb_provider_norm = 'auto';
+        }
+        $cb_country = (string) $geo['country'];
+        $cb_geo_conflict = !empty($geo['geo_conflict']);
+        $cb_asns = (array) $geo['asns'];
+        $cb_edge_is_au_vpn = false;
+        $cb_block_au_vpns = array_key_exists('block_au_vpns', $policy) ? (bool) $policy['block_au_vpns'] : true;
+        $cb_geo_token = trim((string) ($policy['geo_token'] ?? ''));
+        $cb_geo_lookup_enabled = !isset($config['geo_lookup']) || !empty($config['geo_lookup']);
+        $cb_is_pinned_cdn = in_array($cb_provider_norm, ['cloudflare', 'vercel', 'cloudfront', 'gcp'], true);
+        $cb_ip_info = $geo['client_ip_info'];
+        $cb_public_prefix = (is_array($cb_ip_info) && empty($cb_ip_info['is_private'])) ? (string) $cb_ip_info['prefix'] : null;
+        if (
+            $cb_geo_lookup_enabled &&
+            is_callable($geo_lookup_fn) &&
+            $cb_geo_token !== '' &&
+            empty($geo['used_dev_header']) &&
+            $cb_provider_norm !== 'none' &&
+            $cb_public_prefix !== null &&
+            (
+                $cb_provider_norm === 'edge' ||
+                $cb_provider_norm === 'auto' ||
+                ($cb_is_pinned_cdn && $cb_country === 'AU' && $cb_block_au_vpns && empty($cb_asns))
+            )
+        ) {
+            $cb_edge_hit = call_user_func($geo_lookup_fn, $cb_public_prefix, $cb_geo_token, $policy);
+            if (is_array($cb_edge_hit)) {
+                $e_country = pass23_read_valid_iso_country($cb_edge_hit['country'] ?? null) ?? 'XX';
+                $e_asn = pass23_parse_positive_int($cb_edge_hit['asn'] ?? null);
+                if ($cb_provider_norm === 'edge' || $cb_provider_norm === 'auto') {
+                    $cb_country = $e_country;
+                    $cb_geo_conflict = false;
+                    $cb_asns = [];
+                }
+                if ($e_asn !== null && !in_array($e_asn, $cb_asns, true)) {
+                    $cb_asns[] = $e_asn;
+                }
+                $cb_edge_is_au_vpn = !empty($cb_edge_hit['is_au_vpn']);
+            }
+        }
+        $cb_au_vpn_asns = [];
+        foreach ((array) ($policy['au_vpn_asns'] ?? []) as $vpn_asn) {
+            $cb_au_vpn_asns[(int) $vpn_asn] = true;
+        }
+        $cb_matched_vpn = false;
+        foreach ($cb_asns as $cand_asn) {
+            if (isset($cb_au_vpn_asns[(int) $cand_asn])) {
+                $cb_matched_vpn = true;
+                break;
+            }
+        }
+        $cb_is_au_vpn = $cb_country === 'AU' && $cb_block_au_vpns && ($cb_edge_is_au_vpn || $cb_matched_vpn);
+        $cookie_claims = [
+            'sub' => (string) ($check['user_id'] ?? 'verified'),
+            'aud' => $expected_host,
+            'country' => (string) ($check['country'] ?? 'AU'),
+            'lane' => $lane,
+            'strength' => $session_strength,
+            'iat' => $now,
+            'exp' => $exp,
+        ];
+        if ($lane !== 'break_glass_unverified' && isset($check['scopes']) && is_array($check['scopes']) && !empty($check['scopes'])) {
+            $clean_scopes = [];
+            foreach ($check['scopes'] as $s) {
+                if (is_string($s) && trim($s) !== '') {
+                    $clean_scopes[] = trim($s);
+                }
+            }
+            if (!empty($clean_scopes)) {
+                $cookie_claims['scopes'] = $clean_scopes;
+            }
+        }
+        if ($is_break_glass) {
+            $cookie_claims['session_max_age'] = $max_age;
+            $cookie_claims['allowed_routes'] = $bg_allowed_routes;
+            if (!empty($check['break_glass_code']) && is_string($check['break_glass_code'])) {
+                $cookie_claims['break_glass_code'] = trim($check['break_glass_code']);
+            }
+        }
+        if (!$cb_geo_conflict && $cb_country !== 'XX' && preg_match('/^[A-Z]{2}$/', $cb_country) === 1) {
+            $cookie_claims['session_country'] = $cb_country;
+            if ($cb_country === 'AU' && $cb_is_au_vpn) {
+                $cookie_claims['session_au_vpn'] = true;
+            }
+        }
+        $sealed = pass23_sign_cookie_value($cookie_claims, $cookie_secret);
 
         $is_local = !empty($config['allow_insecure_local_cookie']) ||
             ($eff_scheme === 'http' && pass23_is_local_hostname($eff_host));
@@ -896,8 +1106,8 @@ function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = 
             'cookie' => [
                 'name' => $cookie_name,
                 'value' => $sealed,
-                'expires' => $exp,
-                'max_age' => $max_age,
+                'expires' => $is_action_only ? 0 : $exp,
+                'max_age' => $is_action_only ? null : $max_age,
                 'path' => '/',
                 'secure' => !$is_local,
                 'httponly' => true,
@@ -973,12 +1183,90 @@ function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = 
     $gate_policy = (is_array($matched_rule) && !empty($matched_rule['gate_policy']))
         ? (string) $matched_rule['gate_policy']
         : (string) ($policy['gate_policy'] ?? 'foreign_only');
-    $required_strength = pass23_normalize_strength(
+
+    // Resolve effective route required_scopes + min_age (supports age:<1-120>+ and Lite age_declared:<1-120>+)
+    $age_require_id = !empty($policy['age_require_id']);
+    $raw_required_strength = pass23_normalize_strength(
         (is_array($matched_rule) && !empty($matched_rule['min_identity_strength']))
             ? $matched_rule['min_identity_strength']
             : ($policy['min_identity_strength'] ?? 'standard'),
         'standard'
     );
+    $base_strength = ($age_require_id && $raw_required_strength === 'lite')
+        ? 'standard'
+        : $raw_required_strength;
+
+    $required_scopes = [];
+    $explicit_verified_rule_age = null;
+    $explicit_declared_rule_age = null;
+    if (is_array($matched_rule) && isset($matched_rule['required_scopes']) && is_array($matched_rule['required_scopes'])) {
+        foreach ($matched_rule['required_scopes'] as $raw_scope) {
+            if (!is_string($raw_scope)) {
+                continue;
+            }
+            $clean_scope = trim($raw_scope);
+            if ($clean_scope === '') {
+                continue;
+            }
+            if (preg_match('/^age:([1-9]\d{0,2})\+$/', $clean_scope, $age_m) === 1) {
+                $age_val = (int) $age_m[1];
+                if ($age_val >= 1 && $age_val <= 120) {
+                    if ($explicit_verified_rule_age === null || $age_val > $explicit_verified_rule_age) {
+                        $explicit_verified_rule_age = $age_val;
+                    }
+                }
+                continue;
+            }
+            if (preg_match('/^age_declared:([1-9]\d{0,2})\+$/', $clean_scope, $d_age_m) === 1) {
+                $d_age_val = (int) $d_age_m[1];
+                if ($d_age_val >= 1 && $d_age_val <= 120) {
+                    if ($explicit_declared_rule_age === null || $d_age_val > $explicit_declared_rule_age) {
+                        $explicit_declared_rule_age = $d_age_val;
+                    }
+                }
+                continue;
+            }
+            if (!in_array($clean_scope, $required_scopes, true)) {
+                $required_scopes[] = $clean_scope;
+            }
+        }
+    }
+    $explicit_any_rule_age = ($explicit_verified_rule_age !== null && $explicit_declared_rule_age !== null)
+        ? max($explicit_verified_rule_age, $explicit_declared_rule_age)
+        : ($explicit_verified_rule_age !== null ? $explicit_verified_rule_age : $explicit_declared_rule_age);
+
+    $required_min_age = null;
+    $rule_has_min_age = is_array($matched_rule) && array_key_exists('min_age', $matched_rule);
+    $rule_min_age = (is_array($matched_rule) && isset($matched_rule['min_age']) && is_int($matched_rule['min_age']) && $matched_rule['min_age'] >= 1 && $matched_rule['min_age'] <= 120)
+        ? $matched_rule['min_age']
+        : null;
+    $site_min_age = (isset($policy['min_age']) && is_int($policy['min_age']) && $policy['min_age'] >= 1 && $policy['min_age'] <= 120)
+        ? $policy['min_age']
+        : null;
+    if ($rule_min_age !== null) {
+        $required_min_age = $explicit_any_rule_age !== null ? max($rule_min_age, $explicit_any_rule_age) : $rule_min_age;
+    } elseif ($rule_has_min_age && $matched_rule['min_age'] === null) {
+        $required_min_age = $explicit_any_rule_age;
+    } elseif ($explicit_any_rule_age !== null) {
+        $required_min_age = $explicit_any_rule_age;
+    } elseif ($site_min_age !== null) {
+        $required_min_age = $site_min_age;
+    }
+    if ($required_min_age !== null) {
+        $use_declared_age = (!$age_require_id && $base_strength === 'lite' && $explicit_verified_rule_age === null);
+        $required_scopes[] = ($use_declared_age ? 'age_declared:' : 'age:') . $required_min_age . '+';
+    }
+
+    $requires_id_for_scopes = false;
+    foreach ($required_scopes as $rs) {
+        if (preg_match('/^age:([1-9]\d{0,2})\+$/', $rs) === 1 || strpos($rs, 'au_state:') === 0 || $rs === 'bank:name_matched') {
+            $requires_id_for_scopes = true;
+            break;
+        }
+    }
+    $required_strength = ($requires_id_for_scopes && $base_strength === 'lite')
+        ? 'standard'
+        : $base_strength;
 
     $provider_norm = strtolower(trim($trusted_geo_provider));
     if ($provider_norm === '') {
@@ -1043,28 +1331,163 @@ function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = 
     $effective_asn = $matched_vpn_asn !== null ? $matched_vpn_asn : (!empty($resolved_asns) ? $resolved_asns[0] : null);
     $is_au_vpn = $resolved_country === 'AU' && $block_au_vpns && ($edge_is_au_vpn || $matched_vpn_asn !== null);
 
-    // 4. Local signed session cookie (<0.1 ms) with geo-jump revocation & monotonic strength enforcement
-    $raw_cookie = (string) ($cookies[PASS23_SESSION_COOKIE_NAME] ?? ($cookies[PASS23_DEV_SESSION_COOKIE_NAME] ?? ''));
+    // 4. Local signed session cookie (<0.1 ms) with geo-jump revocation, policy revocation & monotonic strength enforcement
+    $allow_dev_cookie = !empty($config['allow_insecure_local_cookie']) ||
+        ($eff_scheme === 'http' && pass23_is_local_hostname($eff_host));
+    $raw_cookie = (string) (
+        $cookies[PASS23_SESSION_COOKIE_NAME]
+        ?? ($allow_dev_cookie ? ($cookies[PASS23_DEV_SESSION_COOKIE_NAME] ?? '') : '')
+    );
+    $clear_cookie = null;
+    $missing_scopes_from_session = [];
     if ($raw_cookie !== '') {
         $claims = pass23_verify_cookie_value($raw_cookie, $cookie_secret, $expected_host, $now);
         if (is_array($claims)) {
-            $jumped = (($claims['country'] ?? '') === 'AU') && (
-                $resolved_geo_conflict ||
-                ($resolved_country !== 'XX' && $resolved_country !== 'AU') ||
-                $is_au_vpn
-            );
+            $revoked_users = is_array($policy['revoked_users'] ?? null) ? $policy['revoked_users'] : [];
+            $claim_sub = (string) ($claims['sub'] ?? '');
+            $claim_iat = isset($claims['iat']) ? (int) $claims['iat'] : 0;
+            $revoked_at = ($claim_sub !== '' && isset($revoked_users[$claim_sub]))
+                ? (int) $revoked_users[$claim_sub]
+                : 0;
+            $is_revoked = ($revoked_at > 0 && $claim_iat <= $revoked_at);
+            if ($is_revoked) {
+                $cookie_name = isset($cookies[PASS23_SESSION_COOKIE_NAME])
+                    ? PASS23_SESSION_COOKIE_NAME
+                    : PASS23_DEV_SESSION_COOKIE_NAME;
+                $clear_cookie = [
+                    'name' => $cookie_name,
+                    'value' => '',
+                    'expires' => $now - 3600,
+                    'max_age' => 0,
+                    'path' => '/',
+                    'secure' => ($cookie_name === PASS23_SESSION_COOKIE_NAME),
+                    'httponly' => true,
+                    'samesite' => 'Lax',
+                ];
+            }
+            $bound_country = (string) ($claims['session_country'] ?? ($claims['country'] ?? 'AU'));
+            $bound_on_au_vpn = !empty($claims['session_au_vpn']);
+            if ($resolved_geo_conflict) {
+                $jumped = true;
+            } elseif ($bound_country === 'AU') {
+                $jumped = ($resolved_country !== 'XX' && $resolved_country !== 'AU') || (!$bound_on_au_vpn && $is_au_vpn);
+            } else {
+                $jumped = (
+                    $bound_country !== 'XX' &&
+                    $resolved_country !== 'XX' &&
+                    $resolved_country !== $bound_country &&
+                    !($resolved_country === 'AU' && !$is_au_vpn)
+                );
+            }
             $claim_strength = pass23_infer_claim_strength($claims['strength'] ?? null, $claims['lane'] ?? null);
-            if (!$jumped && pass23_satisfies_strength($claim_strength, $required_strength)) {
+            $claim_scopes = is_array($claims['scopes'] ?? null) ? $claims['scopes'] : [];
+            $max_granted_age = null;
+            $max_declared_age = null;
+            $granted_map = [];
+            foreach ($claim_scopes as $cs) {
+                if (!is_string($cs)) {
+                    continue;
+                }
+                $cs_clean = trim($cs);
+                $granted_map[$cs_clean] = true;
+                if (preg_match('/^age:([1-9]\d{0,2})\+$/', $cs_clean, $cm) === 1) {
+                    $g_age = (int) $cm[1];
+                    if ($g_age >= 1 && $g_age <= 120) {
+                        if ($max_granted_age === null || $g_age > $max_granted_age) {
+                            $max_granted_age = $g_age;
+                        }
+                        if ($max_declared_age === null || $g_age > $max_declared_age) {
+                            $max_declared_age = $g_age;
+                        }
+                    }
+                } elseif (preg_match('/^age_declared:([1-9]\d{0,2})\+$/', $cs_clean, $dm) === 1) {
+                    $d_age = (int) $dm[1];
+                    if ($d_age >= 1 && $d_age <= 120 && ($max_declared_age === null || $d_age > $max_declared_age)) {
+                        $max_declared_age = $d_age;
+                    }
+                }
+            }
+            $missing_for_route = [];
+            foreach ($required_scopes as $req_s) {
+                if (preg_match('/^age:([1-9]\d{0,2})\+$/', $req_s, $rm) === 1) {
+                    $req_age = (int) $rm[1];
+                    if ($max_granted_age === null || $max_granted_age < $req_age) {
+                        $missing_for_route[] = $req_s;
+                    }
+                } elseif (preg_match('/^age_declared:([1-9]\d{0,2})\+$/', $req_s, $drm) === 1) {
+                    $req_d_age = (int) $drm[1];
+                    if ($max_declared_age === null || $max_declared_age < $req_d_age) {
+                        $missing_for_route[] = $req_s;
+                    }
+                } elseif (!isset($granted_map[$req_s])) {
+                    $missing_for_route[] = $req_s;
+                }
+            }
+            if (!empty($missing_for_route)) {
+                $missing_scopes_from_session = $missing_for_route;
+            }
+            $claim_lane = (string) ($claims['lane'] ?? 'default_id_sms');
+            if (pass23_is_break_glass_lane($claim_lane)) {
+                $allowed_routes = is_array($claims['allowed_routes'] ?? null) ? $claims['allowed_routes'] : [];
+                $route_allowed = false;
+                foreach ($allowed_routes as $ar) {
+                    if (is_string($ar) && pass23_match_pattern($canonical, $ar)) {
+                        $route_allowed = true;
+                        break;
+                    }
+                }
+                if (!$is_revoked && !$jumped && $route_allowed) {
+                    $bg_code = isset($claims['break_glass_code']) && is_string($claims['break_glass_code'])
+                        ? $claims['break_glass_code']
+                        : null;
+                    if ($claim_lane === 'break_glass_unverified') {
+                        if (!empty($required_scopes)) {
+                            $missing_scopes_from_session = $required_scopes;
+                        } else {
+                            return [
+                                'action' => 'allow',
+                                'context' => [
+                                    'verified' => false,
+                                    'decision' => 'break_glass_unverified',
+                                    'country' => $resolved_country !== 'XX' ? $resolved_country : (string) ($claims['country'] ?? 'AU'),
+                                    'asn' => $effective_asn,
+                                    'route' => $route_label,
+                                    'lane' => 'break_glass_unverified',
+                                    'user_id' => (string) ($claims['sub'] ?? ''),
+                                    'break_glass_code' => $bg_code,
+                                ],
+                            ];
+                        }
+                    } elseif (empty($missing_for_route)) {
+                        return [
+                            'action' => 'allow',
+                            'context' => [
+                                'verified' => true,
+                                'decision' => 'break_glass_id',
+                                'country' => $resolved_country !== 'XX' ? $resolved_country : (string) ($claims['country'] ?? 'AU'),
+                                'asn' => $effective_asn,
+                                'route' => $route_label,
+                                'lane' => 'break_glass_id',
+                                'strength' => pass23_normalize_strength($claims['strength'] ?? null, 'standard'),
+                                'scopes' => $claim_scopes,
+                                'user_id' => (string) ($claims['sub'] ?? ''),
+                                'break_glass_code' => $bg_code,
+                            ],
+                        ];
+                    }
+                }
+            } elseif (!$is_revoked && !$jumped && pass23_satisfies_strength($claim_strength, $required_strength) && empty($missing_for_route)) {
                 return [
                     'action' => 'allow',
                     'context' => [
                         'verified' => true,
                         'decision' => 'verified_cookie',
-                        'country' => (string) ($claims['country'] ?? 'AU'),
+                        'country' => $resolved_country !== 'XX' ? $resolved_country : (string) ($claims['country'] ?? 'AU'),
                         'asn' => $effective_asn,
                         'route' => $route_label,
                         'lane' => (string) ($claims['lane'] ?? 'default_id_sms'),
                         'strength' => $claim_strength,
+                        'scopes' => $claim_scopes,
                         'user_id' => (string) ($claims['sub'] ?? ''),
                     ],
                 ];
@@ -1072,10 +1495,11 @@ function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = 
         }
     }
 
-    // 5. Domestic Australian residential fast-path
-    if ($gate_policy === 'foreign_only' && !$resolved_geo_conflict && $resolved_country === 'AU' && !$is_au_vpn) {
+    // 5. Domestic Australian residential fast-path (disabled whenever age/identity scopes are required)
+    if ($gate_policy === 'foreign_only' && empty($required_scopes) && !$resolved_geo_conflict && $resolved_country === 'AU' && !$is_au_vpn) {
         return [
             'action' => 'allow',
+            'cookie' => $clear_cookie,
             'context' => [
                 'verified' => false,
                 'decision' => 'domestic_fastpath',
@@ -1090,6 +1514,7 @@ function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = 
     if (($policy['mode'] ?? 'enforce') === 'monitor') {
         return [
             'action' => 'allow',
+            'cookie' => $clear_cookie,
             'context' => [
                 'verified' => false,
                 'decision' => 'monitor_would_gate',
@@ -1110,9 +1535,14 @@ function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = 
     if ($resolved_country !== '' && $resolved_country !== 'XX') {
         $verify_params['country'] = $resolved_country;
     }
-    $verify_params['reason'] = $is_au_vpn
-        ? 'au_vpn'
-        : ($gate_policy === 'all_traffic' ? 'all_traffic' : 'foreign_ip');
+    if (!empty($required_scopes)) {
+        $verify_params['required_scopes'] = implode(',', $required_scopes);
+    }
+    $verify_params['reason'] = (!empty($missing_scopes_from_session) || !empty($required_scopes))
+        ? 'scope_required'
+        : ($gate_policy === 'all_traffic'
+            ? 'all_traffic'
+            : ($is_au_vpn ? 'au_vpn' : 'foreign_ip'));
     $verify_url = $verify_origin . '/verify?' . http_build_query($verify_params);
 
     $accept = strtolower((string) ($lower_headers['accept'] ?? ''));
@@ -1133,11 +1563,28 @@ function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = 
                 'Cache-Control' => 'no-store',
             ],
             'body' => '',
-            'cookie' => null,
+            'cookie' => $clear_cookie,
         ];
     }
 
     $status = $unauth_action === 'block_403' ? 403 : 401;
+    $err_payload = [
+        'error' => !empty($missing_scopes_from_session) ? '23pass_scope_required' : '23pass_verification_required',
+        'message' => !empty($missing_scopes_from_session)
+            ? '23Pass verification with scope(s) ' . implode(', ', $missing_scopes_from_session) . ' is required for this endpoint.'
+            : '23Pass Australian identity verification is required for this endpoint.',
+        'verify_url' => $verify_url,
+        'route' => $route_label,
+    ];
+    if (!empty($required_scopes)) {
+        $err_payload['required_scopes'] = $required_scopes;
+    }
+    if ($required_min_age !== null) {
+        $err_payload['required_min_age'] = $required_min_age;
+    }
+    if (!empty($missing_scopes_from_session)) {
+        $err_payload['missing_scopes'] = $missing_scopes_from_session;
+    }
     return [
         'action' => 'respond',
         'status' => $status,
@@ -1145,13 +1592,8 @@ function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = 
             'Content-Type' => 'application/json',
             'Cache-Control' => 'no-store',
         ],
-        'body' => json_encode([
-            'error' => '23pass_verification_required',
-            'message' => '23Pass Australian identity verification is required for this endpoint.',
-            'verify_url' => $verify_url,
-            'route' => $route_label,
-        ]),
-        'cookie' => null,
+        'body' => json_encode($err_payload),
+        'cookie' => $clear_cookie,
     ];
 }
 
@@ -1314,6 +1756,9 @@ function pass23_wp_handle_request() {
     $policy = pass23_fetch_policy_cached();
     $fail_open_override = defined('PASS23_FAIL_OPEN') ? (bool) PASS23_FAIL_OPEN : null;
     $session_days_override = defined('PASS23_SESSION_DAYS') ? (int) PASS23_SESSION_DAYS : null;
+    $action_ttl_override = defined('PASS23_ACTION_SESSION_TTL_SECONDS')
+        ? (int) PASS23_ACTION_SESSION_TTL_SECONDS
+        : null;
 
     $outcome = pass23_evaluate_request(
         [
@@ -1336,6 +1781,7 @@ function pass23_wp_handle_request() {
             'cookie_secret' => pass23_get_cookie_secret(),
             'auth_origin' => pass23_get_auth_origin(),
             'session_days' => $session_days_override,
+            'action_session_ttl_seconds' => $action_ttl_override,
             'fail_open' => $fail_open_override,
             'trusted_geo_provider' => (string) pass23_get_config_value('PASS23_TRUSTED_GEO_PROVIDER', 'PASS23_TRUSTED_GEO_PROVIDER', 'auto'),
             'trust_forwarded_host' => (bool) pass23_get_config_value('PASS23_TRUST_FORWARDED_HOST', 'PASS23_TRUST_FORWARDED_HOST', false),
@@ -1346,11 +1792,6 @@ function pass23_wp_handle_request() {
         'pass23_lookup_edge_geo_cached'
     );
 
-    if ($outcome['action'] === 'allow') {
-        $GLOBALS['pass23_request_context'] = $outcome['context'];
-        return;
-    }
-
     if (!empty($outcome['cookie'])) {
         $c = $outcome['cookie'];
         setcookie($c['name'], $c['value'], [
@@ -1360,6 +1801,11 @@ function pass23_wp_handle_request() {
             'httponly' => $c['httponly'],
             'samesite' => $c['samesite'],
         ]);
+    }
+
+    if ($outcome['action'] === 'allow') {
+        $GLOBALS['pass23_request_context'] = $outcome['context'];
+        return;
     }
 
     status_header((int) $outcome['status']);
@@ -1381,4 +1827,322 @@ if (function_exists('add_shortcode')) {
         $site = esc_attr($a['site']);
         return '<script src="' . $sdk . '" async defer></script><div class="pass23-widget" data-site="' . $site . '"></div>';
     });
+
+    add_shortcode('pass23_login_button', function ($atts = []) {
+        $a = shortcode_atts([
+            'href' => '/23pass/login',
+            'label' => 'Continue with 23Pass',
+        ], $atts);
+        $href = esc_url($a['href']);
+        $label = esc_html($a['label']);
+        return '<a href="' . $href . '" class="pass23-login-button" style="display:inline-flex;align-items:center;gap:10px;padding:11px 18px;border-radius:8px;background:#f47b25;color:#fff;font-weight:700;font-family:system-ui,sans-serif;text-decoration:none;">'
+            . '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">'
+            . '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>'
+            . '<path d="m9 12 2 2 4-4"/>'
+            . '</svg>'
+            . $label
+            . '</a>';
+    });
+}
+
+// =============================================================================
+// 23Pass Login ("Continue with 23Pass" — Standard OIDC + PKCE S256 Helpers)
+// =============================================================================
+
+function pass23_base64url_encode($bytes) {
+    return rtrim(strtr(base64_encode($bytes), '+/', '-_'), '=');
+}
+
+function pass23_base64url_decode_json($segment) {
+    $pad = strlen($segment) % 4;
+    if ($pad > 0) {
+        $segment .= str_repeat('=', 4 - $pad);
+    }
+    $decoded = base64_decode(strtr($segment, '-_', '+/'), true);
+    if ($decoded === false) {
+        return null;
+    }
+    $parsed = json_decode($decoded, true);
+    return is_array($parsed) ? $parsed : null;
+}
+
+/**
+ * Generates an RFC 7636 PKCE S256 verifier/challenge pair.
+ *
+ * @return array{code_verifier: string, code_challenge: string, code_challenge_method: string}
+ */
+function pass23_generate_pkce_pair() {
+    $verifier = pass23_base64url_encode(random_bytes(32));
+    $challenge = pass23_base64url_encode(hash('sha256', $verifier, true));
+    return [
+        'code_verifier' => $verifier,
+        'code_challenge' => $challenge,
+        'code_challenge_method' => 'S256',
+    ];
+}
+
+/**
+ * Builds a 23Pass Login ("Continue with 23Pass") OIDC authorization URL with PKCE S256.
+ *
+ * @param array $options Required: client_id, redirect_uri, code_challenge, state.
+ *                       Optional: nonce, scope, min_strength ('lite'|'standard'|'strong'), prompt, auth_origin.
+ * @return string
+ */
+function pass23_build_login_url($options) {
+    $client_id = trim((string) ($options['client_id'] ?? ''));
+    $redirect_uri = trim((string) ($options['redirect_uri'] ?? ''));
+    $code_challenge = trim((string) ($options['code_challenge'] ?? ''));
+    $state = trim((string) ($options['state'] ?? ''));
+    if ($client_id === '' || $redirect_uri === '' || $code_challenge === '' || $state === '') {
+        throw new InvalidArgumentException('23Pass Login requires client_id, redirect_uri, code_challenge, and state.');
+    }
+
+    $issuer = rtrim(trim((string) ($options['auth_origin'] ?? pass23_get_auth_origin())), '/');
+    $raw_scope = trim((string) ($options['scope'] ?? 'openid profile pass23:assurance'));
+    $scope_tokens = array_values(array_filter(preg_split('/\s+/', $raw_scope !== '' ? $raw_scope : 'openid')));
+    if (!in_array('openid', $scope_tokens, true)) {
+        array_unshift($scope_tokens, 'openid');
+    }
+
+    $params = [
+        'response_type' => 'code',
+        'client_id' => $client_id,
+        'redirect_uri' => $redirect_uri,
+        'scope' => implode(' ', $scope_tokens),
+        'code_challenge' => $code_challenge,
+        'code_challenge_method' => 'S256',
+        'state' => $state,
+    ];
+    $nonce = trim((string) ($options['nonce'] ?? ''));
+    if ($nonce !== '') {
+        $params['nonce'] = $nonce;
+    }
+    $min_strength = trim((string) ($options['min_strength'] ?? ''));
+    if ($min_strength !== '') {
+        $params['acr_values'] = 'urn:23pass:strength:' . pass23_normalize_strength($min_strength, 'lite');
+    }
+    $prompt = trim((string) ($options['prompt'] ?? ''));
+    if ($prompt !== '') {
+        $params['prompt'] = $prompt;
+    }
+
+    return $issuer . '/oidc/authorize?' . http_build_query($params, '', '&', PHP_QUERY_RFC3986);
+}
+
+/**
+ * Validates 23Pass Login id_token claims received directly over TLS from POST /oidc/token
+ * (OpenID Connect Core 1.0 §3.1.3.7).
+ *
+ * @return array{valid: bool, claims?: array, error?: string}
+ */
+function pass23_validate_login_id_token_claims(
+    $id_token,
+    $expected_issuer,
+    $expected_client_id,
+    $expected_nonce = '',
+    $min_strength = '',
+    $now = null
+) {
+    $parts = explode('.', trim((string) $id_token));
+    if (count($parts) !== 3 || $parts[0] === '' || $parts[1] === '' || $parts[2] === '') {
+        return ['valid' => false, 'error' => 'invalid_id_token_format'];
+    }
+    $header = pass23_base64url_decode_json($parts[0]);
+    $payload = pass23_base64url_decode_json($parts[1]);
+    if (!is_array($header) || !is_array($payload)) {
+        return ['valid' => false, 'error' => 'invalid_id_token_json'];
+    }
+    if (($header['alg'] ?? '') !== 'RS256') {
+        return ['valid' => false, 'error' => 'unexpected_id_token_alg'];
+    }
+    $iss = rtrim((string) ($payload['iss'] ?? ''), '/');
+    if ($iss !== rtrim((string) $expected_issuer, '/')) {
+        return ['valid' => false, 'error' => 'issuer_mismatch'];
+    }
+    $aud_raw = $payload['aud'] ?? '';
+    $aud_ok = is_array($aud_raw)
+        ? in_array($expected_client_id, $aud_raw, true)
+        : ((string) $aud_raw === (string) $expected_client_id);
+    if (!$aud_ok) {
+        return ['valid' => false, 'error' => 'audience_mismatch'];
+    }
+    $ts = $now === null ? time() : (int) $now;
+    $exp = (int) ($payload['exp'] ?? 0);
+    if ($exp <= $ts - 30) {
+        return ['valid' => false, 'error' => 'id_token_expired'];
+    }
+    $sub = trim((string) ($payload['sub'] ?? ''));
+    if ($sub === '') {
+        return ['valid' => false, 'error' => 'missing_sub'];
+    }
+    if ($expected_nonce !== '') {
+        $actual_nonce = (string) ($payload['nonce'] ?? '');
+        if ($actual_nonce === '' || !hash_equals((string) $expected_nonce, $actual_nonce)) {
+            return ['valid' => false, 'error' => 'nonce_mismatch'];
+        }
+    }
+    if (($payload['kyc_verified'] ?? false) !== true) {
+        return ['valid' => false, 'error' => 'kyc_not_verified'];
+    }
+    $kyc_strength = pass23_normalize_strength($payload['kyc_strength'] ?? 'lite', 'lite');
+    if ($min_strength !== '') {
+        $req_strength = pass23_normalize_strength($min_strength, 'lite');
+        if (!pass23_satisfies_strength($kyc_strength, $req_strength)) {
+            return ['valid' => false, 'error' => 'insufficient_kyc_strength'];
+        }
+    }
+    return [
+        'valid' => true,
+        'claims' => [
+            'sub' => $sub,
+            'iss' => $iss,
+            'aud' => $expected_client_id,
+            'exp' => $exp,
+            'iat' => (int) ($payload['iat'] ?? 0),
+            'auth_time' => isset($payload['auth_time']) ? (int) $payload['auth_time'] : null,
+            'nonce' => isset($payload['nonce']) ? (string) $payload['nonce'] : null,
+            'acr' => isset($payload['acr']) ? (string) $payload['acr'] : null,
+            'amr' => is_array($payload['amr'] ?? null) ? array_values($payload['amr']) : [],
+            'kyc_verified' => true,
+            'kyc_strength' => $kyc_strength,
+            'kyc_lane' => (string) ($payload['kyc_lane'] ?? 'default_id_sms'),
+            'country' => (string) ($payload['country'] ?? 'AU'),
+            'verified_factors' => is_array($payload['verified_factors'] ?? null) ? array_values($payload['verified_factors']) : [],
+        ],
+    ];
+}
+
+/**
+ * Exchanges a single-use 23Pass Login authorization code + PKCE verifier at POST /oidc/token.
+ *
+ * @param array $options Required: client_id, code, redirect_uri, code_verifier.
+ *                       Optional: client_secret, expected_nonce, min_strength, auth_origin, now.
+ * @param callable|null $http_post_fn Optional transport override for tests: fn($url, $headers, $body) => ['status'=>int, 'body'=>string]
+ * @return array{valid: bool, access_token?: string, id_token?: string, token_type?: string, expires_in?: int, scope?: string, claims?: array, error?: string}
+ */
+function pass23_exchange_login_code($options, $http_post_fn = null) {
+    $client_id = trim((string) ($options['client_id'] ?? ''));
+    $code = trim((string) ($options['code'] ?? ''));
+    $redirect_uri = trim((string) ($options['redirect_uri'] ?? ''));
+    $code_verifier = trim((string) ($options['code_verifier'] ?? ''));
+    if ($client_id === '' || $code === '' || $redirect_uri === '' || $code_verifier === '') {
+        return ['valid' => false, 'error' => 'missing_required_parameters'];
+    }
+
+    $issuer = rtrim(trim((string) ($options['auth_origin'] ?? pass23_get_auth_origin())), '/');
+    $url = $issuer . '/oidc/token';
+    $headers = [
+        'Content-Type' => 'application/x-www-form-urlencoded',
+        'Accept' => 'application/json',
+    ];
+    $client_secret = trim((string) ($options['client_secret'] ?? ''));
+    if ($client_secret !== '') {
+        $headers['Authorization'] = 'Basic ' . base64_encode($client_id . ':' . $client_secret);
+    }
+    $body_fields = [
+        'grant_type' => 'authorization_code',
+        'code' => $code,
+        'redirect_uri' => $redirect_uri,
+        'code_verifier' => $code_verifier,
+        'client_id' => $client_id,
+    ];
+
+    if (is_callable($http_post_fn)) {
+        $resp = $http_post_fn($url, $headers, http_build_query($body_fields, '', '&', PHP_QUERY_RFC3986));
+        $status = (int) ($resp['status'] ?? 0);
+        $raw_body = (string) ($resp['body'] ?? '');
+    } else {
+        if (!function_exists('wp_remote_post')) {
+            return ['valid' => false, 'error' => 'wp_http_unavailable'];
+        }
+        $wp_res = wp_remote_post($url, [
+            'timeout' => 8,
+            'headers' => $headers,
+            'body' => $body_fields,
+        ]);
+        if (is_wp_error($wp_res)) {
+            return ['valid' => false, 'error' => 'network_error'];
+        }
+        $status = (int) wp_remote_retrieve_response_code($wp_res);
+        $raw_body = (string) wp_remote_retrieve_body($wp_res);
+    }
+
+    $json = json_decode($raw_body, true);
+    if (!is_array($json)) {
+        return ['valid' => false, 'error' => 'invalid_token_response'];
+    }
+    if ($status < 200 || $status >= 300) {
+        return [
+            'valid' => false,
+            'error' => (string) ($json['error'] ?? ('http_' . $status)),
+        ];
+    }
+
+    $access_token = (string) ($json['access_token'] ?? '');
+    $id_token = (string) ($json['id_token'] ?? '');
+    if ($access_token === '' || $id_token === '') {
+        return ['valid' => false, 'error' => 'missing_tokens'];
+    }
+
+    $validated = pass23_validate_login_id_token_claims(
+        $id_token,
+        $issuer,
+        $client_id,
+        (string) ($options['expected_nonce'] ?? ''),
+        (string) ($options['min_strength'] ?? ''),
+        $options['now'] ?? null
+    );
+    if (empty($validated['valid'])) {
+        return $validated;
+    }
+
+    return [
+        'valid' => true,
+        'access_token' => $access_token,
+        'token_type' => (string) ($json['token_type'] ?? 'Bearer'),
+        'expires_in' => (int) ($json['expires_in'] ?? 3600),
+        'id_token' => $id_token,
+        'scope' => (string) ($json['scope'] ?? 'openid'),
+        'claims' => $validated['claims'],
+    ];
+}
+
+/**
+ * Fetches verified claims from GET /oidc/userinfo using a 23Pass Login Bearer access token.
+ */
+function pass23_fetch_login_userinfo($access_token, $auth_origin = '', $http_get_fn = null) {
+    $token = trim((string) $access_token);
+    if ($token === '') {
+        return ['valid' => false, 'error' => 'missing_access_token'];
+    }
+    $issuer = rtrim($auth_origin !== '' ? trim((string) $auth_origin) : pass23_get_auth_origin(), '/');
+    $url = $issuer . '/oidc/userinfo';
+    $headers = [
+        'Authorization' => 'Bearer ' . $token,
+        'Accept' => 'application/json',
+    ];
+    if (is_callable($http_get_fn)) {
+        $resp = $http_get_fn($url, $headers);
+        $status = (int) ($resp['status'] ?? 0);
+        $raw_body = (string) ($resp['body'] ?? '');
+    } else {
+        if (!function_exists('wp_remote_get')) {
+            return ['valid' => false, 'error' => 'wp_http_unavailable'];
+        }
+        $wp_res = wp_remote_get($url, [
+            'timeout' => 5,
+            'headers' => $headers,
+        ]);
+        if (is_wp_error($wp_res)) {
+            return ['valid' => false, 'error' => 'network_error'];
+        }
+        $status = (int) wp_remote_retrieve_response_code($wp_res);
+        $raw_body = (string) wp_remote_retrieve_body($wp_res);
+    }
+
+    $json = json_decode($raw_body, true);
+    if ($status < 200 || $status >= 300 || !is_array($json) || empty($json['sub'])) {
+        return ['valid' => false, 'error' => is_array($json) ? (string) ($json['error'] ?? ('http_' . $status)) : ('http_' . $status)];
+    }
+    return ['valid' => true, 'userinfo' => $json];
 }

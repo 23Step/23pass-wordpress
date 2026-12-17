@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.2.0 — 2026-12-17
+
+- Added **23Pass Login** (`"Continue with 23Pass"` OIDC + PKCE `S256`) helpers (`pass23_generate_pkce_pair`, `pass23_build_login_url`, `pass23_validate_login_id_token_claims`, `pass23_exchange_login_code`, `pass23_fetch_login_userinfo`) and `[pass23_login_button]` shortcode.
+- Migrated default `PASS23_DEFAULT_AUTH_ORIGIN` to `https://auth.23pass.com`.
+- Hardened session cookies & callbacks: 256-bit HKDF-derived `AES-256-GCM` sealing (`v3wp.`), cookie login CSRF defense, dev-cookie gating, audience isolation, 120 s handoff TTL, geo-bound session cookies, scoped session revocation on full profile clear, and `0`-day action-only session TTL support.
+- Added configurable age checking (`16+` / `18+` / `21+` / custom + `+ID` verification) and 1-time admin break-glass access links.
+
 ## 2.1.0 — 2026-12-14
 
 - Added privacy-preserving `/24` (IPv4) & `/48` (IPv6) edge regional & AU VPN subnet caching in WordPress transients with real peer IP anti-spoofing (`PASS23_TRUSTED_GEO_PROVIDER`).

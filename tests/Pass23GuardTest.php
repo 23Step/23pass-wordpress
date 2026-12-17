@@ -146,7 +146,8 @@ $cb = pass23_evaluate_request([
 });
 assert_same(303, $cb['status'], 'callback 303 redirect');
 assert_same('/wp-admin/index.php', $cb['headers']['Location'], 'callback redirect target');
-assert_true(strpos($cb['cookie']['value'], 'v2wp.') === 0, 'signed v2wp cookie');
+$expected_prefix = pass23_wp_aes_gcm_available() ? 'v3wp.' : 'v2wp.';
+assert_true(strpos($cb['cookie']['value'], $expected_prefix) === 0, 'sealed cookie uses expected v3wp AES-256-GCM prefix');
 
 $cookie_jar = [$cb['cookie']['name'] => $cb['cookie']['value']];
 $ok = pass23_evaluate_request([
@@ -303,4 +304,344 @@ $probe_bad = pass23_evaluate_request([
 ], $policy, array_merge($config, ['now' => $probe_now]));
 assert_same(400, $probe_bad['status'], 'forged probe falls through to 400 callback');
 
-echo "All 14 WordPress 23Pass Guard test groups passed!\n";
+// 15. Route Guard Break-Glass Passes (ID-checked + No-ID TTL cap, route scoping, statutory age block, and revocation)
+$bg_policy = [
+    'version' => 1,
+    'site_key' => 'pk_live_wp_bg',
+    'hostname' => 'shop.example.com.au',
+    'status' => 'active',
+    'mode' => 'enforce',
+    'route_strategy' => 'protect_listed',
+    'protected_routes' => [
+        ['pattern' => '/wp-admin/*', 'methods' => [], 'gate_policy' => 'all_traffic', 'min_identity_strength' => 'strong', 'unauth_action' => 'json_401'],
+        ['pattern' => '/billing/*', 'methods' => [], 'gate_policy' => 'all_traffic', 'min_identity_strength' => 'standard', 'unauth_action' => 'json_401'],
+        ['pattern' => '/alcohol/*', 'methods' => [], 'gate_policy' => 'foreign_only', 'min_identity_strength' => 'standard', 'required_scopes' => ['age:18+'], 'unauth_action' => 'json_401'],
+    ],
+    'gate_policy' => 'foreign_only',
+    'min_identity_strength' => 'standard',
+    'session_ttl_days' => 30,
+    'block_au_vpns' => true,
+    'fail_open' => false,
+];
+$bg_now = 1760000000;
+$bg_cfg = array_merge($config, ['now' => $bg_now, 'trusted_geo_provider' => 'cloudflare', 'geo_lookup' => false]);
+
+$bg_cb_id = pass23_evaluate_request([
+    'method' => 'POST',
+    'path' => '/__23pass/callback',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'US'],
+    'post' => ['pass_token' => 'tok_wp_bg_id', 'next' => '/wp-admin/index.php'],
+], $bg_policy, $bg_cfg, function ($tok) {
+    return [
+        'valid' => true,
+        'user_id' => 'pass:bgp_wp_1',
+        'country' => 'US',
+        'kyc_verified' => true,
+        'kyc_lane' => 'break_glass_id',
+        'kyc_strength' => 'standard',
+        'scopes' => ['au_human', 'age:18+'],
+        'session_max_age' => 1800,
+        'allowed_routes' => ['/wp-admin/*'],
+        'break_glass_code' => 'BG-WPID-1111',
+        'token_use' => 'callback',
+    ];
+});
+assert_same(303, $bg_cb_id['status'], 'WP break-glass ID callback redirects 303');
+assert_same(1800, $bg_cb_id['cookie']['max_age'], 'WP break-glass cookie TTL hard-capped to 1800s');
+$wp_bg_id_cookie = $bg_cb_id['cookie']['value'];
+
+$wp_bg_admin_ok = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/wp-admin/index.php',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'US', 'Accept' => 'application/json'],
+    'cookies' => [PASS23_SESSION_COOKIE_NAME => $wp_bg_id_cookie],
+], $bg_policy, $bg_cfg);
+assert_same('allow', $wp_bg_admin_ok['action'], 'WP break-glass ID allowed on /wp-admin/*');
+assert_same(true, $wp_bg_admin_ok['context']['verified'], 'WP break-glass ID marks verified=true');
+assert_same('break_glass_id', $wp_bg_admin_ok['context']['decision'], 'WP break-glass ID decision');
+assert_same('BG-WPID-1111', $wp_bg_admin_ok['context']['break_glass_code'], 'WP break-glass code surfaced');
+
+$wp_bg_billing_denied = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/billing/orders',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'US', 'Accept' => 'application/json'],
+    'cookies' => [PASS23_SESSION_COOKIE_NAME => $wp_bg_id_cookie],
+], $bg_policy, $bg_cfg);
+assert_same('respond', $wp_bg_billing_denied['action'], 'WP break-glass ID denied outside allowed_routes');
+
+// Revoked via revoked_users -> rejected immediately
+$bg_policy_revoked = array_merge($bg_policy, ['revoked_users' => ['pass:bgp_wp_1' => $bg_now + 5]]);
+$wp_bg_revoked = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/wp-admin/index.php',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'US', 'Accept' => 'application/json'],
+    'cookies' => [PASS23_SESSION_COOKIE_NAME => $wp_bg_id_cookie],
+], $bg_policy_revoked, array_merge($bg_cfg, ['now' => $bg_now + 10]));
+assert_same('respond', $wp_bg_revoked['action'], 'WP revoked break-glass session rejected');
+
+// No-ID break-glass unlocks /wp-admin/* (verified=false) but NEVER bypasses /alcohol/* (age:18+)
+$bg_cb_noid = pass23_evaluate_request([
+    'method' => 'POST',
+    'path' => '/__23pass/callback',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'US'],
+    'post' => ['pass_token' => 'tok_wp_bg_noid', 'next' => '/wp-admin/index.php'],
+], $bg_policy, $bg_cfg, function ($tok) {
+    return [
+        'valid' => true,
+        'user_id' => 'pass:bgp_wp_2',
+        'country' => 'US',
+        'kyc_verified' => false,
+        'kyc_lane' => 'break_glass_unverified',
+        'session_max_age' => 900,
+        'allowed_routes' => ['/*'],
+        'break_glass_code' => 'BG-WPNO-2222',
+        'token_use' => 'callback',
+    ];
+});
+assert_same(900, $bg_cb_noid['cookie']['max_age'], 'WP no-ID break-glass cookie capped to 900s');
+$wp_bg_noid_cookie = $bg_cb_noid['cookie']['value'];
+
+$wp_noid_admin = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/wp-admin/index.php',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'US', 'Accept' => 'application/json'],
+    'cookies' => [PASS23_SESSION_COOKIE_NAME => $wp_bg_noid_cookie],
+], $bg_policy, $bg_cfg);
+assert_same('allow', $wp_noid_admin['action'], 'WP no-ID break-glass allowed on /wp-admin/*');
+assert_same(false, $wp_noid_admin['context']['verified'], 'WP no-ID break-glass marks verified=false');
+assert_same('break_glass_unverified', $wp_noid_admin['context']['decision'], 'WP no-ID break-glass decision');
+
+$wp_noid_age = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/alcohol/wine',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'US', 'Accept' => 'application/json'],
+    'cookies' => [PASS23_SESSION_COOKIE_NAME => $wp_bg_noid_cookie],
+], $bg_policy, $bg_cfg);
+assert_same('respond', $wp_noid_age['action'], 'WP no-ID break-glass NEVER bypasses statutory age:18+ route');
+
+// 16. Reject unprefixed 23pass_session dev cookie on HTTPS prod (subdomain cookie tossing defense)
+$dev_gate_cfg = [
+    'site_key' => 'pk_live_wp_dev_gate',
+    'secret_key' => 'sk_live_wp_dev_gate_secret',
+    'trusted_geo_provider' => 'cloudflare',
+    'allow_insecure_local_cookie' => false,
+];
+$dev_gate_policy = [
+    'hostname' => 'shop.example.com.au',
+    'status' => 'active',
+    'mode' => 'enforce',
+    'route_strategy' => 'protect_listed',
+    'gate_policy' => 'all_traffic',
+    'min_identity_strength' => 'standard',
+    'protected_routes' => [
+        ['pattern' => '/wp-admin/*', 'methods' => [], 'gate_policy' => 'all_traffic', 'unauth_action' => 'auto'],
+    ],
+    'bypass_paths' => [],
+    'ip_allowlist' => [],
+    'au_vpn_asns' => [9009],
+];
+$tossed_val = pass23_sign_cookie_value([
+    'sub' => 'usr-wp-tossed',
+    'aud' => 'shop.example.com.au',
+    'country' => 'AU',
+    'session_country' => 'AU',
+    'lane' => 'default_id_sms',
+    'strength' => 'standard',
+    'iat' => time(),
+    'exp' => time() + 3600,
+], $dev_gate_cfg['secret_key']);
+$wp_tossed_res = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/wp-admin/index.php',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'AU', 'Accept' => 'application/json'],
+    'cookies' => [PASS23_DEV_SESSION_COOKIE_NAME => $tossed_val],
+], $dev_gate_policy, $dev_gate_cfg);
+assert_same('respond', $wp_tossed_res['action'], 'WP rejects unprefixed 23pass_session cookie on HTTPS prod');
+
+$wp_host_ok = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/wp-admin/index.php',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'AU', 'Accept' => 'application/json'],
+    'cookies' => [PASS23_SESSION_COOKIE_NAME => $tossed_val],
+], $dev_gate_policy, $dev_gate_cfg);
+assert_same('allow', $wp_host_ok['action'], 'WP accepts __Host-23pass_session cookie on HTTPS prod');
+
+// 17. Post-quantum AES-256-GCM cookie confidentiality, cross-host AAD binding, tampering & legacy v2wp rejection
+if (pass23_wp_aes_gcm_available()) {
+    assert_true(strpos($tossed_val, 'v3wp.') === 0, 'WP cookie sealed with v3wp AES-256-GCM');
+    $v3_parts = explode('.', $tossed_val);
+    assert_same(3, count($v3_parts), 'v3wp cookie has 3 segments');
+    $raw_ct = base64_decode(strtr($v3_parts[2] . str_repeat('=', (4 - (strlen($v3_parts[2]) % 4)) % 4), '-_', '+/'), true);
+    assert_true(is_string($raw_ct) && strpos($raw_ct, 'usr-wp-tossed') === false, 'v3wp cookie ciphertext hides sub claim');
+    assert_true(strpos($raw_ct, 'shop.example.com.au') === false, 'v3wp cookie ciphertext hides aud claim');
+
+    // Cross-host transplant MUST fail HKDF + AEAD AAD authentication
+    assert_same(null, pass23_verify_cookie_value($tossed_val, $dev_gate_cfg['secret_key'], 'other.example.com.au'), 'v3wp rejects cross-host transplant');
+
+    // Tampered tag/ciphertext MUST fail authentication
+    $tampered_v3 = $v3_parts[0] . '.' . $v3_parts[1] . '.' . substr($v3_parts[2], 0, -4) . 'AAAA';
+    assert_same(null, pass23_verify_cookie_value($tampered_v3, $dev_gate_cfg['secret_key'], 'shop.example.com.au'), 'v3wp rejects tampered ciphertext');
+
+    // Legacy unencrypted v2wp HMAC cookie MUST be rejected when AES-256-GCM is available
+    $legacy_json = json_encode([
+        'sub' => 'usr-legacy-wp',
+        'aud' => 'shop.example.com.au',
+        'country' => 'AU',
+        'lane' => 'default_id_sms',
+        'strength' => 'standard',
+        'exp' => time() + 3600,
+    ], JSON_UNESCAPED_SLASHES);
+    $legacy_b64 = rtrim(strtr(base64_encode($legacy_json), '+/', '-_'), '=');
+    $legacy_sig = hash_hmac('sha256', $legacy_b64, $dev_gate_cfg['secret_key']);
+    assert_same(null, pass23_verify_cookie_value('v2wp.' . $legacy_b64 . '.' . $legacy_sig, $dev_gate_cfg['secret_key'], 'shop.example.com.au'), 'legacy unencrypted v2wp cookie rejected when AES-256-GCM is available');
+}
+
+// 18. session_ttl_days = 0 -> non-persistent browser session cookie (expires=0, max_age=null) + configurable step-up exp
+$zero_now = 1765005000;
+$zero_policy = array_merge($bg_policy, ['session_ttl_days' => 0]);
+$zero_cfg = array_merge($bg_cfg, ['now' => $zero_now]);
+$zero_cb = pass23_evaluate_request([
+    'method' => 'POST',
+    'path' => '/__23pass/callback',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'AU'],
+    'post' => ['pass_token' => 'tok_wp_zero', 'next' => '/wp-admin/index.php'],
+], $zero_policy, $zero_cfg, function ($tok) {
+    return [
+        'valid' => true,
+        'user_id' => 'usr_wp_zero_1',
+        'country' => 'AU',
+        'kyc_verified' => true,
+        'kyc_lane' => 'strong_id_sms_bank',
+        'kyc_strength' => 'strong',
+        'token_use' => 'callback',
+    ];
+});
+assert_same(0, $zero_cb['cookie']['expires'], 'WP session_ttl_days=0 emits non-persistent browser session cookie (expires=0)');
+assert_same(null, $zero_cb['cookie']['max_age'], 'WP session_ttl_days=0 omits persistent max_age');
+$zero_claims = pass23_verify_cookie_value($zero_cb['cookie']['value'], $zero_cfg['secret_key'], 'shop.example.com.au', $zero_now);
+assert_same($zero_now + 900, $zero_claims['exp'], 'WP session_ttl_days=0 defaults cryptographic exp to 900s (15 min)');
+
+$zero_custom_cb = pass23_evaluate_request([
+    'method' => 'POST',
+    'path' => '/__23pass/callback',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'AU'],
+    'post' => ['pass_token' => 'tok_wp_zero_custom', 'next' => '/wp-admin/index.php'],
+], array_merge($bg_policy, ['session_ttl_days' => 30]), array_merge($zero_cfg, ['session_days' => 0, 'action_session_ttl_seconds' => 300]), function ($tok) {
+    return [
+        'valid' => true,
+        'user_id' => 'usr_wp_zero_2',
+        'country' => 'AU',
+        'kyc_verified' => true,
+        'kyc_lane' => 'strong_id_sms_bank',
+        'kyc_strength' => 'strong',
+        'token_use' => 'callback',
+    ];
+});
+assert_same(0, $zero_custom_cb['cookie']['expires'], 'WP session_days=0 override emits browser session cookie');
+$zero_custom_claims = pass23_verify_cookie_value($zero_custom_cb['cookie']['value'], $zero_cfg['secret_key'], 'shop.example.com.au', $zero_now);
+assert_same($zero_now + 300, $zero_custom_claims['exp'], 'WP action_session_ttl_seconds=300 sets 5-minute cryptographic exp');
+
+// 19. 23Pass Login (OIDC + PKCE S256) helpers
+$pkce = pass23_generate_pkce_pair();
+assert_same('S256', $pkce['code_challenge_method'], 'PKCE method is S256');
+assert_true(strlen($pkce['code_verifier']) >= 43, 'PKCE verifier has >= 43 chars');
+assert_same(43, strlen($pkce['code_challenge']), 'PKCE SHA-256 base64url challenge is 43 chars');
+
+$login_url = pass23_build_login_url([
+    'client_id' => 'p23oidc_wp_shop',
+    'redirect_uri' => 'https://shop.example.com.au/23pass/callback',
+    'code_challenge' => $pkce['code_challenge'],
+    'state' => 'wp_state_1',
+    'nonce' => 'wp_nonce_1',
+    'min_strength' => 'standard',
+]);
+assert_true(strpos($login_url, 'https://auth.23pass.com/oidc/authorize?') === 0, 'Login URL targets auth.23pass.com/oidc/authorize');
+assert_true(strpos($login_url, 'acr_values=urn%3A23pass%3Astrength%3Astandard') !== false, 'Login URL includes acr_values strength floor');
+assert_true(strpos($login_url, 'code_challenge_method=S256') !== false, 'Login URL includes S256 PKCE');
+
+$login_now = 1765006000;
+$fake_id_token = pass23_base64url_encode(json_encode(['alg' => 'RS256', 'typ' => 'JWT', 'kid' => 'oidc-1']))
+    . '.'
+    . pass23_base64url_encode(json_encode([
+        'iss' => 'https://auth.23pass.com',
+        'sub' => 'p23_wp_pairwise_1',
+        'aud' => 'p23oidc_wp_shop',
+        'iat' => $login_now,
+        'exp' => $login_now + 3600,
+        'nonce' => 'wp_nonce_1',
+        'acr' => 'urn:23pass:strength:standard',
+        'amr' => ['hwk', 'sms', 'idv'],
+        'kyc_verified' => true,
+        'kyc_strength' => 'standard',
+        'kyc_lane' => 'default_id_sms',
+        'country' => 'AU',
+        'verified_factors' => ['passkey', 'sms', 'au_id'],
+    ]))
+    . '.fakesig';
+
+$seen_basic = '';
+$exchanged = pass23_exchange_login_code([
+    'client_id' => 'p23oidc_wp_shop',
+    'client_secret' => 'p23sec_wp',
+    'code' => 'wp_code_1',
+    'redirect_uri' => 'https://shop.example.com.au/23pass/callback',
+    'code_verifier' => $pkce['code_verifier'],
+    'expected_nonce' => 'wp_nonce_1',
+    'min_strength' => 'standard',
+    'now' => $login_now,
+], function ($url, $headers, $body) use ($fake_id_token, &$seen_basic) {
+    assert_same('https://auth.23pass.com/oidc/token', $url, 'Token exchange calls /oidc/token');
+    $seen_basic = $headers['Authorization'] ?? '';
+    return [
+        'status' => 200,
+        'body' => json_encode([
+            'access_token' => 'p23at_wp_1',
+            'token_type' => 'Bearer',
+            'expires_in' => 3600,
+            'id_token' => $fake_id_token,
+            'scope' => 'openid profile pass23:assurance',
+        ]),
+    ];
+});
+assert_true($exchanged['valid'], '23Pass Login code exchange succeeds');
+assert_same('Basic ' . base64_encode('p23oidc_wp_shop:p23sec_wp'), $seen_basic, 'Confidential client sends Basic auth');
+assert_same('p23_wp_pairwise_1', $exchanged['claims']['sub'], 'Pairwise sub decoded cleanly');
+
+$too_weak = pass23_validate_login_id_token_claims($fake_id_token, 'https://auth.23pass.com', 'p23oidc_wp_shop', 'wp_nonce_1', 'strong', $login_now);
+assert_same(false, $too_weak['valid'], 'Strong strength check rejects standard id_token');
+assert_same('insufficient_kyc_strength', $too_weak['error'], 'Error reports insufficient_kyc_strength');
+
+$bad_nonce = pass23_validate_login_id_token_claims($fake_id_token, 'https://auth.23pass.com', 'p23oidc_wp_shop', 'wrong_nonce', 'lite', $login_now);
+assert_same(false, $bad_nonce['valid'], 'Nonce mismatch rejected');
+
+$userinfo = pass23_fetch_login_userinfo('p23at_wp_1', '', function ($url, $headers) {
+    assert_same('https://auth.23pass.com/oidc/userinfo', $url, 'UserInfo calls /oidc/userinfo');
+    assert_same('Bearer p23at_wp_1', $headers['Authorization'] ?? '', 'UserInfo passes Bearer token');
+    return ['status' => 200, 'body' => json_encode(['sub' => 'p23_wp_pairwise_1', 'kyc_verified' => true])];
+});
+assert_true($userinfo['valid'], 'UserInfo fetch succeeds');
+assert_same('p23_wp_pairwise_1', $userinfo['userinfo']['sub'], 'UserInfo returns sub');
+
+echo "All 19 WordPress 23Pass Guard test groups passed!\n";
