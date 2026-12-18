@@ -4,7 +4,7 @@ Tags: security, australia, identity, passkey, woocommerce
 Requires at least: 6.0
 Tested up to: 6.7
 Requires PHP: 7.4
-Stable tag: 2.2.0
+Stable tag: 2.3.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -34,6 +34,11 @@ define('PASS23_TRUSTED_GEO_PROVIDER', 'cloudflare');
 3. Manage protected routes (`/wp-admin/*`, `/wp-login.php`, `/checkout/*`) live in your 23Pass Dashboard.
 
 == Changelog ==
+
+= 2.3.0 =
+* Added composable **Physical Security Key (FIDO2 / AAL3)** and **4FA** route enforcement parity (`require_hardware_key`, `hwk` session claim).
+* Replaced regex glob matching with a linear-time NFA route matcher (eliminating double-wildcard bugs and ReDoS), hardened localhost dev-header activation, and fixed query-string/array routing edge cases.
+* Added MySQL-safe bounded GeoIP transient ring caching and outage backoff for high-traffic WordPress & WooCommerce sites.
 
 = 2.2.0 =
 * Added **23Pass Login** (`"Continue with 23Pass"` OIDC + PKCE `S256`) helpers (`pass23_generate_pkce_pair`, `pass23_build_login_url`, `pass23_exchange_login_code`, `pass23_fetch_login_userinfo`) and `[pass23_login_button]` shortcode.

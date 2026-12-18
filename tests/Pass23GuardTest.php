@@ -582,24 +582,48 @@ assert_true(strpos($login_url, 'acr_values=urn%3A23pass%3Astrength%3Astandard') 
 assert_true(strpos($login_url, 'code_challenge_method=S256') !== false, 'Login URL includes S256 PKCE');
 
 $login_now = 1765006000;
-$fake_id_token = pass23_base64url_encode(json_encode(['alg' => 'RS256', 'typ' => 'JWT', 'kid' => 'oidc-1']))
-    . '.'
-    . pass23_base64url_encode(json_encode([
-        'iss' => 'https://auth.23pass.com',
-        'sub' => 'p23_wp_pairwise_1',
-        'aud' => 'p23oidc_wp_shop',
-        'iat' => $login_now,
-        'exp' => $login_now + 3600,
-        'nonce' => 'wp_nonce_1',
-        'acr' => 'urn:23pass:strength:standard',
-        'amr' => ['hwk', 'sms', 'idv'],
-        'kyc_verified' => true,
-        'kyc_strength' => 'standard',
-        'kyc_lane' => 'default_id_sms',
-        'country' => 'AU',
-        'verified_factors' => ['passkey', 'sms', 'au_id'],
-    ]))
-    . '.fakesig';
+$test_rsa_key = openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA]);
+$test_rsa_details = openssl_pkey_get_details($test_rsa_key);
+$test_jwks = [
+    'keys' => [
+        [
+            'kty' => 'RSA',
+            'kid' => 'oidc-1',
+            'use' => 'sig',
+            'alg' => 'RS256',
+            'n' => pass23_base64url_encode($test_rsa_details['rsa']['n']),
+            'e' => pass23_base64url_encode($test_rsa_details['rsa']['e']),
+        ],
+    ],
+];
+$sign_rs256 = function (array $header, array $payload) use ($test_rsa_key): string {
+    $input = pass23_base64url_encode(json_encode($header)) . '.' . pass23_base64url_encode(json_encode($payload));
+    $sig = '';
+    openssl_sign($input, $sig, $test_rsa_key, OPENSSL_ALGO_SHA256);
+    return $input . '.' . pass23_base64url_encode($sig);
+};
+$base_login_claims = [
+    'iss' => 'https://auth.23pass.com',
+    'sub' => 'p23_wp_pairwise_1',
+    'aud' => 'p23oidc_wp_shop',
+    'iat' => $login_now,
+    'exp' => $login_now + 3600,
+    'nonce' => 'wp_nonce_1',
+    'acr' => 'urn:23pass:strength:standard',
+    'amr' => ['hwk', 'sms', 'idv'],
+    'kyc_verified' => true,
+    'kyc_strength' => 'standard',
+    'kyc_lane' => 'default_id_sms',
+    'country' => 'AU',
+    'verified_factors' => ['passkey', 'sms', 'au_id'],
+];
+$signed_id_token = $sign_rs256(['alg' => 'RS256', 'typ' => 'JWT', 'kid' => 'oidc-1'], $base_login_claims);
+
+pass23_clear_login_jwks_cache();
+$jwks_get_fn = function ($url, $headers) use ($test_jwks) {
+    assert_same('https://auth.23pass.com/.well-known/oidc-jwks.json', $url, 'JWKS fetch calls /.well-known/oidc-jwks.json');
+    return ['status' => 200, 'body' => json_encode($test_jwks)];
+};
 
 $seen_basic = '';
 $exchanged = pass23_exchange_login_code([
@@ -611,7 +635,7 @@ $exchanged = pass23_exchange_login_code([
     'expected_nonce' => 'wp_nonce_1',
     'min_strength' => 'standard',
     'now' => $login_now,
-], function ($url, $headers, $body) use ($fake_id_token, &$seen_basic) {
+], function ($url, $headers, $body) use ($signed_id_token, &$seen_basic) {
     assert_same('https://auth.23pass.com/oidc/token', $url, 'Token exchange calls /oidc/token');
     $seen_basic = $headers['Authorization'] ?? '';
     return [
@@ -620,20 +644,63 @@ $exchanged = pass23_exchange_login_code([
             'access_token' => 'p23at_wp_1',
             'token_type' => 'Bearer',
             'expires_in' => 3600,
-            'id_token' => $fake_id_token,
+            'id_token' => $signed_id_token,
             'scope' => 'openid profile pass23:assurance',
         ]),
     ];
-});
-assert_true($exchanged['valid'], '23Pass Login code exchange succeeds');
+}, $jwks_get_fn);
+assert_true($exchanged['valid'], '23Pass Login code exchange with RS256 JWKS verification succeeds');
 assert_same('Basic ' . base64_encode('p23oidc_wp_shop:p23sec_wp'), $seen_basic, 'Confidential client sends Basic auth');
 assert_same('p23_wp_pairwise_1', $exchanged['claims']['sub'], 'Pairwise sub decoded cleanly');
 
-$too_weak = pass23_validate_login_id_token_claims($fake_id_token, 'https://auth.23pass.com', 'p23oidc_wp_shop', 'wp_nonce_1', 'strong', $login_now);
+// Forged RS256 signature is rejected
+$id_parts = explode('.', $signed_id_token);
+$forged_sig_res = pass23_verify_login_id_token(
+    $id_parts[0] . '.' . $id_parts[1] . '.AAAA',
+    ['client_id' => 'p23oidc_wp_shop', 'now' => $login_now, 'jwks' => $test_jwks]
+);
+assert_same(false, $forged_sig_res['valid'], 'Forged RS256 signature rejected');
+assert_same('invalid_id_token_signature', $forged_sig_res['error'], 'Error reports invalid_id_token_signature');
+
+// Future nbf and multi-aud missing azp rejected
+$nbf_tok = $sign_rs256(['alg' => 'RS256', 'kid' => 'oidc-1'], array_merge($base_login_claims, ['nbf' => $login_now + 120]));
+$nbf_res = pass23_verify_login_id_token($nbf_tok, ['client_id' => 'p23oidc_wp_shop', 'now' => $login_now, 'jwks' => $test_jwks]);
+assert_same(false, $nbf_res['valid'], 'Future nbf rejected');
+assert_same('id_token_not_yet_valid', $nbf_res['error'], 'Error reports id_token_not_yet_valid');
+
+$multi_aud_tok = $sign_rs256(['alg' => 'RS256', 'kid' => 'oidc-1'], array_merge($base_login_claims, ['aud' => ['p23oidc_wp_shop', 'other_client']]));
+$multi_aud_res = pass23_verify_login_id_token($multi_aud_tok, ['client_id' => 'p23oidc_wp_shop', 'now' => $login_now, 'jwks' => $test_jwks]);
+assert_same(false, $multi_aud_res['valid'], 'Multi-audience without azp rejected');
+assert_same('azp_mismatch', $multi_aud_res['error'], 'Error reports azp_mismatch');
+
+// Non-HTTPS auth_origin rejected
+$unsafe_origin_res = pass23_exchange_login_code([
+    'client_id' => 'p23oidc_wp_shop',
+    'code' => 'c',
+    'redirect_uri' => 'https://shop.example.com.au/cb',
+    'code_verifier' => 'v',
+    'auth_origin' => 'http://evil.example.com',
+]);
+assert_same(false, $unsafe_origin_res['valid'], 'Non-HTTPS auth_origin rejected');
+assert_same('unsafe_auth_origin', $unsafe_origin_res['error'], 'Error reports unsafe_auth_origin');
+
+$too_weak = pass23_verify_login_id_token($signed_id_token, [
+    'client_id' => 'p23oidc_wp_shop',
+    'expected_nonce' => 'wp_nonce_1',
+    'min_strength' => 'strong',
+    'now' => $login_now,
+    'jwks' => $test_jwks,
+]);
 assert_same(false, $too_weak['valid'], 'Strong strength check rejects standard id_token');
 assert_same('insufficient_kyc_strength', $too_weak['error'], 'Error reports insufficient_kyc_strength');
 
-$bad_nonce = pass23_validate_login_id_token_claims($fake_id_token, 'https://auth.23pass.com', 'p23oidc_wp_shop', 'wrong_nonce', 'lite', $login_now);
+$bad_nonce = pass23_verify_login_id_token($signed_id_token, [
+    'client_id' => 'p23oidc_wp_shop',
+    'expected_nonce' => 'wrong_nonce',
+    'min_strength' => 'lite',
+    'now' => $login_now,
+    'jwks' => $test_jwks,
+]);
 assert_same(false, $bad_nonce['valid'], 'Nonce mismatch rejected');
 
 $userinfo = pass23_fetch_login_userinfo('p23at_wp_1', '', function ($url, $headers) {
@@ -644,4 +711,144 @@ $userinfo = pass23_fetch_login_userinfo('p23at_wp_1', '', function ($url, $heade
 assert_true($userinfo['valid'], 'UserInfo fetch succeeds');
 assert_same('p23_wp_pairwise_1', $userinfo['userinfo']['sub'], 'UserInfo returns sub');
 
-echo "All 19 WordPress 23Pass Guard test groups passed!\n";
+// 20. Security hardening: pass23_parse_bool, callback geo-lookup string origin, and no localhost auto dev-headers
+assert_same(false, pass23_parse_bool('false', true), 'string "false" parses to boolean false');
+assert_same(false, pass23_parse_bool('0', true), 'string "0" parses to boolean false');
+assert_same(true, pass23_parse_bool('true', false), 'string "true" parses to boolean true');
+
+$cb_geo_origins = [];
+pass23_evaluate_request([
+    'method' => 'POST',
+    'path' => '/__23pass/callback',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'peer_ip' => '1.128.42.10',
+    'post' => ['pass_token' => 'tok_cb_geo', 'next' => '/wp-admin'],
+], $policy_with_geo, $config, function () {
+    return ['valid' => true, 'user_id' => 'usr_cb_geo', 'country' => 'AU', 'kyc_lane' => 'default_id_sms', 'kyc_strength' => 'standard'];
+}, function ($prefix, $token, $origin) use (&$cb_geo_origins) {
+    $cb_geo_origins[] = $origin;
+    return ['prefix' => $prefix, 'country' => 'AU', 'asn' => 1221, 'is_au_vpn' => false];
+});
+assert_same(1, count($cb_geo_origins), 'callback geo lookup fired once');
+assert_same('https://auth.23pass.com.au', $cb_geo_origins[0], 'callback geo lookup passes origin string (not $policy array)');
+
+$localhost_dev_spoof = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/checkout/cart',
+    'scheme' => 'https',
+    'host' => 'localhost',
+    'headers' => ['X-23Pass-Dev-Country' => 'AU', 'CF-IPCountry' => 'US', 'Accept' => 'application/json'],
+], $policy, array_merge($config, ['allow_insecure_local_cookie' => false]));
+assert_same('respond', $localhost_dev_spoof['action'], 'localhost Host header alone does NOT enable X-23Pass-Dev-* headers');
+
+// 21. WordPress routing bypasses (?rest_route=, /index.php/, ?wc-ajax=, ?pagename=, case-insensitivity, bypass traversal)
+$wp_rest_route = pass23_evaluate_request([
+    'method' => 'POST',
+    'path' => '/',
+    'query_string' => 'rest_route=/shop/order',
+    'query' => ['rest_route' => '/shop/order'],
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'US', 'Accept' => 'application/json'],
+], $policy, $config);
+assert_same('respond', $wp_rest_route['action'], '?rest_route=/shop/order caught by /wp-json/shop/* rule');
+
+$wp_rest_bypass_try = pass23_evaluate_request([
+    'method' => 'POST',
+    'path' => '/health',
+    'query_string' => 'rest_route=/shop/order',
+    'query' => ['rest_route' => '/shop/order'],
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'US', 'Accept' => 'application/json'],
+], $policy, $config);
+assert_same('respond', $wp_rest_bypass_try['action'], '/health?rest_route=/shop/order cannot abuse bypass_paths');
+
+$wp_index_php = pass23_evaluate_request([
+    'method' => 'POST',
+    'path' => '/index.php/wp-json/shop/order',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'US', 'Accept' => 'application/json'],
+], $policy, $config);
+assert_same('respond', $wp_index_php['action'], '/index.php/ prefix caught by /wp-json/shop/* rule');
+
+$wp_wc_ajax = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/',
+    'query_string' => 'wc-ajax=checkout',
+    'query' => ['wc-ajax' => 'checkout'],
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'US', 'Accept' => 'application/json'],
+], $policy, $config);
+assert_same('respond', $wp_wc_ajax['action'], '?wc-ajax=checkout caught by /checkout/* rule');
+
+$wp_pagename = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/',
+    'query_string' => 'pagename=checkout',
+    'query' => ['pagename' => 'checkout'],
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'US', 'Accept' => 'application/json'],
+], $policy, $config);
+assert_same('respond', $wp_pagename['action'], '?pagename=checkout caught by /checkout/* rule');
+
+$wp_uppercase = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/WP-ADMIN/options.php',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'AU', 'Accept' => 'application/json'],
+], $policy, $config);
+assert_same('respond', $wp_uppercase['action'], 'Uppercase /WP-ADMIN/options.php matched case-insensitively');
+
+// 22. Hardware key (require_hardware_key / hwk) enforcement & IPv6 CIDR allowlist
+$hwk_policy = array_merge($policy, [
+    'protected_routes' => [
+        ['pattern' => '/vault/*', 'methods' => [], 'gate_policy' => 'all_traffic', 'require_hardware_key' => true, 'unauth_action' => 'json_401'],
+    ],
+]);
+$hwk_cb = pass23_evaluate_request([
+    'method' => 'POST',
+    'path' => '/__23pass/callback',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'AU'],
+    'post' => ['pass_token' => 'tok_hwk', 'next' => '/vault/keys'],
+], $hwk_policy, $config, function () {
+    return ['valid' => true, 'user_id' => 'usr_hwk', 'country' => 'AU', 'kyc_lane' => 'strong_id_sms_bank', 'kyc_strength' => 'strong', 'hardware_key_verified' => true];
+});
+$hwk_cookie = $hwk_cb['cookie']['value'];
+
+$no_hwk_res = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/vault/keys',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'AU', 'Accept' => 'application/json'],
+    'cookies' => $cookie_jar,
+], $hwk_policy, $config);
+assert_same('respond', $no_hwk_res['action'], 'Session without hwk rejected on require_hardware_key route');
+$no_hwk_body = json_decode($no_hwk_res['body'], true);
+assert_same('23pass_hardware_key_required', $no_hwk_body['error'], 'HWK error code returned');
+assert_same(true, $no_hwk_body['require_hardware_key'], 'require_hardware_key flag returned');
+assert_true(strpos($no_hwk_body['verify_url'], 'require_hwk=1') !== false, 'verify_url includes require_hwk=1');
+
+$with_hwk_res = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/vault/keys',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'AU', 'Accept' => 'application/json'],
+    'cookies' => [PASS23_SESSION_COOKIE_NAME => $hwk_cookie],
+], $hwk_policy, $config);
+assert_same('allow', $with_hwk_res['action'], 'Session with hwk=true allowed on require_hardware_key route');
+assert_same(true, $with_hwk_res['context']['hardware_key_verified'], 'Context surfaces hardware_key_verified=true');
+
+assert_true(pass23_is_ip_in_allowlist('2001:db8:abcd::42', ['2001:db8:abcd::/48']), 'IPv6 CIDR match');
+assert_true(!pass23_is_ip_in_allowlist('2001:db8:abce::42', ['2001:db8:abcd::/48']), 'IPv6 CIDR mismatch');
+
+echo "All 22 WordPress 23Pass Guard test groups passed!\n";

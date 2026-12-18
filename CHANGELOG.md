@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.3.0 — 2026-12-18
+
+- Added composable **Physical Security Key (FIDO2 / AAL3)** and **4FA** route enforcement parity (`require_hardware_key`, `hwk` session claim).
+- Replaced regex glob matching with a linear-time NFA route matcher (eliminating double-wildcard bugs and ReDoS), hardened localhost dev-header activation, and fixed array/routing edge cases.
+- Added MySQL-safe bounded GeoIP transient ring caching and outage backoff for high-traffic WordPress & WooCommerce deployments.
+
 ## 2.2.0 — 2026-12-17
 
 - Added **23Pass Login** (`"Continue with 23Pass"` OIDC + PKCE `S256`) helpers (`pass23_generate_pkce_pair`, `pass23_build_login_url`, `pass23_validate_login_id_token_claims`, `pass23_exchange_login_code`, `pass23_fetch_login_userinfo`) and `[pass23_login_button]` shortcode.

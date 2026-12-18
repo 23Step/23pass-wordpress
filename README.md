@@ -10,7 +10,7 @@ Official zero-DNS **Route Guard** middleware, **Action Widget**, and **23Pass Lo
 - **Sub-millisecond local sessions:** Post-quantum-safe 256-bit `AES-256-GCM` sealed cookies (`v3wp.`, HKDF-SHA-256 per-host key + AAD binding) with monotonic identity strength enforcement (`lite < standard < strong`), `0`-day action-only step-up sessions, configurable age checks (`18+` / custom + `+ID`), 1-time admin break-glass links, and instant geo-jump / AU VPN ASN revocation.
 - **Works on any host or CDN (privacy-preserving regional & VPN detection):** Evaluates truncated IPv4 `/24` and IPv6 `/48` prefixes cached for 15 minutes in WordPress transients (raw visitor IPs are never transmitted for regional checks, and public pages trigger zero lookups). Optionally pin your provider via `PASS23_TRUSTED_GEO_PROVIDER` (`'auto'`, `'edge'`, `'cloudflare'`, `'vercel'`, `'cloudfront'`, `'gcp'`, or `'none'`).
 - **Action Widget shortcode:** Drop `[pass23_widget]` into any form and verify `$_POST['23pass_token']` via `pass23_verify_token_remote()`.
-- **Live Integration Status & Signed Probes:** Sends `X-23Pass-SDK: 23pass-wordpress/2.2.0` on policy sync and answers HMAC-SHA256 authenticated `X-23Pass-Probe` challenges on `GET /__23pass/callback` for the 23Pass Dashboard **Status** tab (silently ignoring unauthenticated probes).
+- **Live Integration Status & Signed Probes:** Sends `X-23Pass-SDK: 23pass-wordpress/2.3.0` on policy sync and answers HMAC-SHA256 authenticated `X-23Pass-Probe` challenges on `GET /__23pass/callback` for the 23Pass Dashboard **Status** tab (silently ignoring unauthenticated probes).
 
 ## Installation
 
