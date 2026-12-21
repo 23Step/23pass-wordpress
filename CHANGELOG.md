@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.4.0 — 2026-12-21
+
+- Added `require_hardware_key` (FIDO2 / AAL3 / 4FA) support to 23Pass Login helpers (`pass23_build_login_url`, `pass23_validate_login_id_token_claims`, `pass23_exchange_login_code`) plus `hardware_key_verified`, `email`, `email_verified`, and `records_match_status` claim validation.
+- Added edge `X-23Pass-CF-AU-VPN` header handling, opt-in `fail_closed_on_geo_lookup_error` enforcement, and WordPress routing bypass hardening (`POST` `rest_route`/`pagename`, leading-slash `REQUEST_URI`, unpinned `CF-Connecting-IP` anti-spoofing).
+
 ## 2.3.0 — 2026-12-18
 
 - Added composable **Physical Security Key (FIDO2 / AAL3)** and **4FA** route enforcement parity (`require_hardware_key`, `hwk` session claim).

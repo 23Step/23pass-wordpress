@@ -1,14 +1,14 @@
-=== 23Pass Australian Identity Guard ===
+=== 23Pass™ Australian Identity Guard ===
 Contributors: 23pass, 23step
 Tags: security, australia, identity, passkey, woocommerce
 Requires at least: 6.0
 Tested up to: 6.7
 Requires PHP: 7.4
-Stable tag: 2.3.0
+Stable tag: 2.4.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
-Zero-DNS Route Guard middleware and Action Widget for WordPress and WooCommerce, synced live with the 23Pass Dashboard.
+Zero-DNS Route Guard middleware, Action Widget, and 23Pass™ Login (OIDC + PKCE) for WordPress and WooCommerce, synced live with the 23Pass Dashboard.
 
 == Description ==
 
@@ -17,7 +17,7 @@ Protect `/wp-admin`, `/wp-login.php`, WooCommerce checkout, or any custom route 
 * **Route Guard:** Live ETag policy sync every 60 seconds with stale-forever outage fallback.
 * **Sub-millisecond local sessions:** Post-quantum-safe `AES-256-GCM` sealed cookies (`v3wp.`) verified locally with instant geo-jump & AU VPN ASN revocation.
 * **Action Widget shortcode:** Drop `[pass23_widget]` into any form and verify `$_POST['23pass_token']` using `pass23_verify_token_remote()`.
-* **23Pass Login (OIDC + PKCE):** Drop `[pass23_login_button]` onto login pages and use `pass23_generate_pkce_pair()`, `pass23_build_login_url()`, `pass23_exchange_login_code()`, and `pass23_fetch_login_userinfo()`.
+* **23Pass™ Login (OIDC + PKCE):** Drop `[pass23_login_button]` onto login pages and use `pass23_generate_pkce_pair()`, `pass23_build_login_url()`, `pass23_verify_login_id_token()`, `pass23_exchange_login_code()`, and `pass23_fetch_login_userinfo()`.
 
 == Installation ==
 
@@ -34,6 +34,10 @@ define('PASS23_TRUSTED_GEO_PROVIDER', 'cloudflare');
 3. Manage protected routes (`/wp-admin/*`, `/wp-login.php`, `/checkout/*`) live in your 23Pass Dashboard.
 
 == Changelog ==
+
+= 2.4.0 =
+* Added `require_hardware_key` (FIDO2 / AAL3 / 4FA), `hardware_key_verified`, `records_match_status`, and verified `email` / `email_verified` claims support to **23Pass™ Login** OIDC helpers.
+* Hardened routing and geo security: leading multi-slash `REQUEST_URI` parsing (`pass23_split_request_uri`), POST body `rest_route` and `pagename` enforcement, unpinned `CF-Connecting-IP` anti-spoofing, rightmost `X-Forwarded-Host`/`Proto` resolution, `%25`/`%00` path rejection, edge `X-23Pass-CF-AU-VPN` detection, and opt-in `fail_closed_on_geo_lookup_error`.
 
 = 2.3.0 =
 * Added composable **Physical Security Key (FIDO2 / AAL3)** and **4FA** route enforcement parity (`require_hardware_key`, `hwk` session claim).

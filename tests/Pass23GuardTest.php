@@ -18,6 +18,13 @@ function assert_true($cond, string $label): void {
     }
 }
 
+function assert_contains(string $needle, $haystack, string $label): void {
+    if (!is_string($haystack) || strpos($haystack, $needle) === false) {
+        fwrite(STDERR, "FAIL [{$label}]: expected " . var_export($haystack, true) . " to contain " . var_export($needle, true) . "\n");
+        exit(1);
+    }
+}
+
 // 1. Pathname canonicalization defeats percent-encoding, double-encoding, and traversal
 assert_same('/admin/users', pass23_canonicalize_pathname('/%61dmin/users'), 'single percent decode');
 assert_same('/admin/users', pass23_canonicalize_pathname('/%2561dmin/users'), 'double percent decode');
@@ -851,4 +858,157 @@ assert_same(true, $with_hwk_res['context']['hardware_key_verified'], 'Context su
 assert_true(pass23_is_ip_in_allowlist('2001:db8:abcd::42', ['2001:db8:abcd::/48']), 'IPv6 CIDR match');
 assert_true(!pass23_is_ip_in_allowlist('2001:db8:abce::42', ['2001:db8:abcd::/48']), 'IPv6 CIDR mismatch');
 
-echo "All 22 WordPress 23Pass Guard test groups passed!\n";
+// 23. Leading-slash REQUEST_URI parsing, POST rest_route/pagename, and unpinned CF-Connecting-IP anti-spoofing
+list($split_path_2, $split_qs_2) = pass23_split_request_uri('//wp-json/shop/order?foo=1');
+assert_same('//wp-json/shop/order', $split_path_2, 'Double-slash REQUEST_URI preserves full path');
+assert_same('foo=1', $split_qs_2, 'Double-slash REQUEST_URI preserves query string');
+list($split_path_3, $split_qs_3) = pass23_split_request_uri('///checkout/cart#frag');
+assert_same('///checkout/cart', $split_path_3, 'Triple-slash REQUEST_URI does not collapse to /');
+assert_same('', $split_qs_3, 'Fragment stripped cleanly');
+
+$wp_post_rest = pass23_evaluate_request([
+    'method' => 'POST',
+    'path' => '/',
+    'post' => ['rest_route' => '/shop/order'],
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'US', 'Accept' => 'application/json'],
+], $policy, $config);
+assert_same('respond', $wp_post_rest['action'], 'POST body rest_route=/shop/order caught by /wp-json/shop/* rule');
+
+$wp_post_page = pass23_evaluate_request([
+    'method' => 'POST',
+    'path' => '/',
+    'post' => ['pagename' => 'lite/secret'],
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'US', 'Accept' => 'application/json'],
+], $policy, $config);
+assert_same('respond', $wp_post_page['action'], 'POST body pagename=lite/secret caught by /lite/* rule');
+
+$wp_spoof_cf_allowlist = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/wp-admin/options.php',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-Connecting-IP' => '203.0.113.42', 'Accept' => 'application/json'],
+], $policy, $config);
+assert_same('respond', $wp_spoof_cf_allowlist['action'], 'Spoofed CF-Connecting-IP rejected for ip_allowlist on unpinned auto provider');
+
+// 24. Edge X-23Pass-CF-AU-VPN header and opt-in fail_closed_on_geo_lookup_error
+$cf_config = array_merge($config, [
+    'trusted_geo_provider' => 'cloudflare',
+    'geo_lookup_fn' => function () {
+        return null; // Simulate /api/v1/geo outage
+    },
+]);
+$cf_policy_geo = array_merge($policy, [
+    'geo_token' => 'g1.wp.test',
+    'fail_open' => false,
+]);
+$wp_edge_vpn_hdr = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/checkout/pay',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => [
+        'CF-IPCountry' => 'AU',
+        'CF-Connecting-IP' => '103.216.220.102',
+        'X-23Pass-CF-AU-VPN' => '1',
+        'Accept' => 'text/html',
+    ],
+], $cf_policy_geo, $cf_config);
+assert_same('respond', $wp_edge_vpn_hdr['action'], 'X-23Pass-CF-AU-VPN: 1 forces verification');
+assert_contains('reason=au_vpn', $wp_edge_vpn_hdr['headers']['Location'], 'Redirect reason is au_vpn for edge VPN header');
+
+$cf_config_strict = array_merge($cf_config, ['fail_closed_on_geo_lookup_error' => true]);
+$wp_geo_fc = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/checkout/pay',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => [
+        'CF-IPCountry' => 'AU',
+        'CF-Connecting-IP' => '1.128.0.1',
+        'Accept' => 'text/html',
+    ],
+], $cf_policy_geo, $cf_config_strict);
+assert_same('respond', $wp_geo_fc['action'], 'Opt-in fail_closed_on_geo_lookup_error gates AU when geo lookup fails');
+assert_contains('reason=geo_unverified', $wp_geo_fc['headers']['Location'], 'Redirect reason is geo_unverified when pinned CDN fails closed');
+
+// 25. 23Pass Login require_hardware_key (AAL3 / 4FA), email scope, and records_match_status claims
+$wp_login_hwk_url = pass23_build_login_url([
+    'client_id' => 'p23oidc_wp_4fa',
+    'redirect_uri' => 'https://shop.example.com.au/23pass/callback',
+    'code_challenge' => 'chal_wp_4fa',
+    'state' => 'st_wp_4fa',
+    'scope' => 'openid profile email pass23:assurance',
+    'min_strength' => 'strong',
+    'require_hardware_key' => true,
+]);
+assert_contains('acr_values=urn%3A23pass%3Astrength%3Astrong%3Ahwk', $wp_login_hwk_url, 'Login URL encodes strong:hwk acr_values');
+assert_contains('scope=openid%20profile%20email%20pass23%3Aassurance', $wp_login_hwk_url, 'Login URL includes email scope');
+
+$wp_login_aal3_url = pass23_build_login_url([
+    'client_id' => 'p23oidc_wp_4fa',
+    'redirect_uri' => 'https://shop.example.com.au/23pass/callback',
+    'code_challenge' => 'chal_wp_4fa',
+    'state' => 'st_wp_4fa',
+    'require_hardware_key' => true,
+]);
+assert_contains('acr_values=urn%3A23pass%3Aaal%3A3', $wp_login_aal3_url, 'Login URL encodes urn:23pass:aal:3 when only require_hardware_key is set');
+
+$wp_now = time();
+$wp_no_hwk_jwt = pass23_base64url_encode(json_encode(['alg' => 'RS256'])) . '.' .
+    pass23_base64url_encode(json_encode([
+        'iss' => 'https://auth.23pass.com',
+        'sub' => 'p23_wp_u1',
+        'aud' => 'p23oidc_wp_4fa',
+        'iat' => $wp_now,
+        'exp' => $wp_now + 600,
+        'kyc_verified' => true,
+        'kyc_strength' => 'strong',
+        'hardware_key_verified' => false,
+    ])) . '.sig';
+$wp_no_hwk_res = pass23_validate_login_id_token_claims(
+    $wp_no_hwk_jwt,
+    'https://auth.23pass.com',
+    'p23oidc_wp_4fa',
+    '',
+    'strong',
+    $wp_now,
+    true
+);
+assert_true(empty($wp_no_hwk_res['valid']), 'Rejects id_token missing hardware_key_verified when require_hardware_key=true');
+assert_same('hardware_key_required', $wp_no_hwk_res['error'], 'Error code is hardware_key_required');
+
+$wp_hwk_email_jwt = pass23_base64url_encode(json_encode(['alg' => 'RS256'])) . '.' .
+    pass23_base64url_encode(json_encode([
+        'iss' => 'https://auth.23pass.com',
+        'sub' => 'p23_wp_u2',
+        'aud' => 'p23oidc_wp_4fa',
+        'iat' => $wp_now,
+        'exp' => $wp_now + 600,
+        'kyc_verified' => true,
+        'kyc_strength' => 'strong',
+        'hardware_key_verified' => true,
+        'records_match_status' => 'match',
+        'email' => 'alice@shop.example.com.au',
+        'email_verified' => true,
+    ])) . '.sig';
+$wp_hwk_email_res = pass23_validate_login_id_token_claims(
+    $wp_hwk_email_jwt,
+    'https://auth.23pass.com',
+    'p23oidc_wp_4fa',
+    '',
+    'strong',
+    $wp_now,
+    true
+);
+assert_true(!empty($wp_hwk_email_res['valid']), 'Accepts id_token with hardware_key_verified=true');
+assert_true($wp_hwk_email_res['claims']['hardware_key_verified'] === true, 'Preserves hardware_key_verified claim');
+assert_same('match', $wp_hwk_email_res['claims']['records_match_status'], 'Preserves records_match_status claim');
+assert_same('alice@shop.example.com.au', $wp_hwk_email_res['claims']['email'], 'Preserves email claim');
+assert_true($wp_hwk_email_res['claims']['email_verified'] === true, 'Preserves email_verified claim');
+
+echo "All 25 WordPress 23Pass Guard test groups passed!\n";
