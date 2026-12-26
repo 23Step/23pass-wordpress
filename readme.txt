@@ -8,7 +8,7 @@ Stable tag: 2.4.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
-Zero-DNS Route Guard middleware, Action Widget, and 23Pass™ Login (OIDC + PKCE) for WordPress and WooCommerce, synced live with the 23Pass Dashboard.
+Zero-DNS Site Guard (Route Guard middleware & Action Guard) and 23Pass™ Login (OIDC + PKCE) for WordPress and WooCommerce, synced live with the 23Pass Dashboard.
 
 == Description ==
 
@@ -16,7 +16,7 @@ Protect `/wp-admin`, `/wp-login.php`, WooCommerce checkout, or any custom route 
 
 * **Route Guard:** Live ETag policy sync every 60 seconds with stale-forever outage fallback.
 * **Sub-millisecond local sessions:** Post-quantum-safe `AES-256-GCM` sealed cookies (`v3wp.`) verified locally with instant geo-jump & AU VPN ASN revocation.
-* **Action Widget shortcode:** Drop `[pass23_widget]` into any form and verify `$_POST['23pass_token']` using `pass23_verify_token_remote()`.
+* **Action Guard shortcode:** Drop `[pass23_widget]` into any form and verify `$_POST['23pass_token']` using `pass23_verify_token_remote()`.
 * **23Pass™ Login (OIDC + PKCE):** Drop `[pass23_login_button]` onto login pages and use `pass23_generate_pkce_pair()`, `pass23_build_login_url()`, `pass23_verify_login_id_token()`, `pass23_exchange_login_code()`, and `pass23_fetch_login_userinfo()`.
 
 == Installation ==

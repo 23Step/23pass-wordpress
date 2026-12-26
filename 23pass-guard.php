@@ -2,7 +2,7 @@
 /**
  * Plugin Name: 23Pass™ Australian Identity Guard
  * Plugin URI: https://github.com/23Step/23pass-wordpress
- * Description: Zero-DNS Route Guard middleware, Action Widget & 23Pass™ Login (OIDC + PKCE) for WordPress and WooCommerce, synced live with the 23Pass Dashboard.
+ * Description: Zero-DNS Site Guard (Route Guard middleware & Action Guard) + 23Pass™ Login (OIDC + PKCE) for WordPress and WooCommerce, synced live with the 23Pass Dashboard.
  * Version: 2.4.0
  * Requires at least: 6.0
  * Requires PHP: 7.4

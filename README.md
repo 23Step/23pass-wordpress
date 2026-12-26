@@ -1,6 +1,6 @@
 # 23Pass™ Australian Identity Guard — WordPress & WooCommerce Plugin
 
-Official zero-DNS **Route Guard** middleware, **Action Widget**, and **23Pass™ Login** (`"Continue with 23Pass™"` OIDC + PKCE) plugin for **[23Pass™](https://23pass.com.au)** on WordPress and WooCommerce.
+Official zero-DNS **Site Guard** (**Route Guard** middleware + **Action Guard**) and **23Pass™ Login** (`"Continue with 23Pass™"` OIDC + PKCE) plugin for **[23Pass™](https://23pass.com.au)** on WordPress and WooCommerce.
 
 ## Features
 
@@ -9,7 +9,7 @@ Official zero-DNS **Route Guard** middleware, **Action Widget**, and **23Pass™
 - **Live Dashboard route sync:** Caches `GET /api/v1/policy` in WordPress transients (60 s TTL) with `If-None-Match` (`ETag` / `304`) support and stale-forever outage fallback (`pass23_policy_last_good`).
 - **Sub-millisecond local sessions:** Post-quantum-safe 256-bit `AES-256-GCM` sealed cookies (`v3wp.`, HKDF-SHA-256 per-host key + AAD binding) with monotonic identity strength enforcement (`lite < standard < strong`), composable FIDO2 hardware key enforcement (`require_hardware_key`), `0`-day action-only step-up sessions, configurable age checks (`18+` / custom + `+ID`), 1-time admin break-glass links, and instant geo-jump / AU VPN ASN revocation.
 - **Works on any host or CDN (privacy-preserving regional & VPN detection):** Evaluates truncated IPv4 `/24` and IPv6 `/48` prefixes cached for 15 minutes in a MySQL-safe bounded transient ring (raw visitor IPs are never transmitted for regional checks, and public pages trigger zero lookups). Optionally pin your provider via `PASS23_TRUSTED_GEO_PROVIDER` (`'auto'`, `'edge'`, `'cloudflare'`, `'vercel'`, `'cloudfront'`, `'gcp'`, or `'none'`).
-- **Action Widget shortcode:** Drop `[pass23_widget]` into any form and verify `$_POST['23pass_token']` via `pass23_verify_token_remote()`.
+- **Action Guard shortcode:** Drop `[pass23_widget]` into any form and verify `$_POST['23pass_token']` via `pass23_verify_token_remote()`.
 - **Live Integration Status & Signed Probes:** Sends `X-23Pass-SDK: 23pass-wordpress/2.4.0` on policy sync and answers HMAC-SHA256 authenticated `X-23Pass-Probe` challenges on `GET /__23pass/callback` for the 23Pass Dashboard **Status** tab (silently ignoring unauthenticated probes).
 
 ## Installation
@@ -29,7 +29,7 @@ Official zero-DNS **Route Guard** middleware, **Action Widget**, and **23Pass™
    ```
 4. Configure your protected routes live in the [23Pass Dashboard](https://app.23pass.com.au).
 
-## Action Widget Verification Example
+## Action Guard Verification Example
 
 Place `[pass23_widget]` inside any WordPress or WooCommerce form, then verify on submission:
 
