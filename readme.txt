@@ -4,7 +4,7 @@ Tags: security, australia, identity, passkey, woocommerce
 Requires at least: 6.0
 Tested up to: 6.7
 Requires PHP: 7.4
-Stable tag: 2.4.0
+Stable tag: 2.5.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -34,6 +34,11 @@ define('PASS23_TRUSTED_GEO_PROVIDER', 'cloudflare');
 3. Manage protected routes (`/wp-admin/*`, `/wp-login.php`, `/checkout/*`) live in your 23Pass Dashboard.
 
 == Changelog ==
+
+= 2.5.0 =
+* Restored end-to-end route/action metrics reporting (`POST /api/v1/sdk/metrics`) and aligned Site Guard (Route Guard & Action Guard) terminology.
+* Fixed `missing_callback_state` on mobile handoffs and strict cross-site POST browsers, added opt-in Hardened ID + Face Only mode (`allow_id_only_hardened`), and defaulted fail-open during Monitor Mode onboarding until Enforce.
+* Applied security audit remediations across callback state enforcement, path canonicalization, and geo/host header validation.
 
 = 2.4.0 =
 * Added `require_hardware_key` (FIDO2 / AAL3 / 4FA), `hardware_key_verified`, `records_match_status`, and verified `email` / `email_verified` claims support to **23Pass™ Login** OIDC helpers.

@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.5.0 — 2026-12-26
+
+- Added privacy-preserving batched route/action metrics reporting (`POST /api/v1/sdk/metrics`) and aligned Site Guard (Route Guard & Action Guard) terminology.
+- Added opt-in **Hardened ID + Face Only** mode (`allow_id_only_hardened`) and defaulted fail-open during Monitor Mode onboarding until Enforce.
+- Fixed `missing_callback_state` on mobile handoffs and strict cross-site POST browsers, and applied white-box security audit remediations across callback state enforcement, matrix-parameter/encoded-dot route matching, and auto-mode fail-closed geo handling.
+
 ## 2.4.0 — 2026-12-21
 
 - Added `require_hardware_key` (FIDO2 / AAL3 / 4FA) support to 23Pass Login helpers (`pass23_build_login_url`, `pass23_validate_login_id_token_claims`, `pass23_exchange_login_code`) plus `hardware_key_verified`, `email`, `email_verified`, and `records_match_status` claim validation.

@@ -83,16 +83,27 @@ $res = pass23_evaluate_request([
 assert_same('allow', $res['action'], 'public allow');
 assert_same('unmatched_passthrough', $res['context']['decision'], 'public decision');
 
-// 5. Domestic AU residential visitor on foreign_only /checkout/* passes silently
+// 5. Domestic AU residential visitor on foreign_only /checkout/* passes silently (pinned Cloudflare provider)
 $res = pass23_evaluate_request([
     'method' => 'GET',
     'path' => '/checkout/cart',
     'scheme' => 'https',
     'host' => 'shop.example.com.au',
     'headers' => ['CF-IPCountry' => 'AU', 'Accept' => 'text/html'],
-], $policy, $config);
+], $policy, array_merge($config, ['trusted_geo_provider' => 'cloudflare']));
 assert_same('allow', $res['action'], 'AU fastpath allow');
 assert_same('domestic_fastpath', $res['context']['decision'], 'AU fastpath decision');
+
+// 5b. Unpinned auto mode without edge geo refuses spoofed CF-IPCountry: AU (MED-09)
+$res_auto_spoof = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/checkout/cart',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'AU', 'Accept' => 'text/html'],
+], $policy, $config);
+assert_same('respond', $res_auto_spoof['action'], 'auto mode without edge geo refuses spoofed CF-IPCountry: AU');
+assert_contains('reason=geo_unverified', $res_auto_spoof['headers']['Location'], 'auto mode without edge geo sets reason=geo_unverified');
 
 // 6. Cross-CDN geo spoofing (forged CF-IPCountry: AU + X-Vercel-IP-Country: US) fails closed
 $res = pass23_evaluate_request([
@@ -105,14 +116,14 @@ $res = pass23_evaluate_request([
 assert_same('respond', $res['action'], 'cross-CDN conflict blocked');
 assert_same(302, $res['status'], 'cross-CDN conflict redirect');
 
-// 7. AU VPN ASN blocked even if benign header also sent
+// 7. AU VPN ASN blocked on pinned Cloudflare provider
 $res = pass23_evaluate_request([
     'method' => 'GET',
     'path' => '/checkout/cart',
     'scheme' => 'https',
     'host' => 'shop.example.com.au',
-    'headers' => ['CF-IPCountry' => 'AU', 'X-23Pass-CF-ASN' => '1221', 'X-Client-ASN' => '9009', 'Accept' => 'text/html'],
-], $policy, $config);
+    'headers' => ['CF-IPCountry' => 'AU', 'X-23Pass-CF-ASN' => '9009', 'Accept' => 'text/html'],
+], $policy, array_merge($config, ['trusted_geo_provider' => 'cloudflare']));
 assert_same('respond', $res['action'], 'VPN blocked');
 assert_true(strpos($res['headers']['Location'], 'reason=au_vpn') !== false, 'VPN reason in redirect');
 
@@ -140,12 +151,36 @@ $res = pass23_evaluate_request([
 assert_same(403, $res['status'], 'silent token rejected at callback');
 assert_same(null, $res['cookie'], 'no cookie for silent token');
 
-// 10. Callback seals valid cookie, allows /wp-admin/*, and revokes on overseas geo-jump
+// 10. Callback requires valid HMAC-signed __Host-23pass_cb_state cookie, seals valid cookie, allows /wp-admin/*, and revokes on overseas geo-jump
+$cb_no_state = pass23_evaluate_request([
+    'method' => 'POST',
+    'path' => '/__23pass/callback',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'post' => ['pass_token' => 'tok_human', 'next' => '/wp-admin/index.php'],
+], $policy, $config, function () {
+    return ['valid' => true, 'user_id' => 'usr_wp_1', 'country' => 'AU', 'kyc_lane' => 'default_id_sms', 'kyc_strength' => 'standard'];
+});
+assert_same(403, $cb_no_state['status'], 'callback without state cookie rejected 403 (Login CSRF defense)');
+assert_same(null, $cb_no_state['cookie'], 'no cookie issued without callback state');
+
+$gate_redir = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/wp-admin/index.php',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'AU', 'Accept' => 'text/html'],
+], $policy, $config);
+assert_same(302, $gate_redir['status'], 'gated admin redirect 302');
+assert_true(!empty($gate_redir['extra_cookies'][0]['name']), '302 redirect issues callback state cookie');
+$wp_state_cookies = [$gate_redir['extra_cookies'][0]['name'] => $gate_redir['extra_cookies'][0]['value']];
+
 $cb = pass23_evaluate_request([
     'method' => 'POST',
     'path' => '/__23pass/callback',
     'scheme' => 'https',
     'host' => 'shop.example.com.au',
+    'cookies' => $wp_state_cookies,
     'post' => ['pass_token' => 'tok_human', 'next' => '/wp-admin/index.php'],
 ], $policy, $config, function ($tok, $host, $req_strength) {
     assert_same('lite', $req_strength, 'callback passes required_strength=lite');
@@ -525,12 +560,14 @@ if (pass23_wp_aes_gcm_available()) {
 $zero_now = 1765005000;
 $zero_policy = array_merge($bg_policy, ['session_ttl_days' => 0]);
 $zero_cfg = array_merge($bg_cfg, ['now' => $zero_now]);
+$zero_state_val = pass23_sign_callback_state_cookie($zero_cfg['secret_key'], 'shop.example.com.au', $zero_now);
 $zero_cb = pass23_evaluate_request([
     'method' => 'POST',
     'path' => '/__23pass/callback',
     'scheme' => 'https',
     'host' => 'shop.example.com.au',
     'headers' => ['CF-IPCountry' => 'AU'],
+    'cookies' => [PASS23_CALLBACK_STATE_COOKIE_NAME => $zero_state_val],
     'post' => ['pass_token' => 'tok_wp_zero', 'next' => '/wp-admin/index.php'],
 ], $zero_policy, $zero_cfg, function ($tok) {
     return [
@@ -554,6 +591,7 @@ $zero_custom_cb = pass23_evaluate_request([
     'scheme' => 'https',
     'host' => 'shop.example.com.au',
     'headers' => ['CF-IPCountry' => 'AU'],
+    'cookies' => [PASS23_CALLBACK_STATE_COOKIE_NAME => $zero_state_val],
     'post' => ['pass_token' => 'tok_wp_zero_custom', 'next' => '/wp-admin/index.php'],
 ], array_merge($bg_policy, ['session_ttl_days' => 30]), array_merge($zero_cfg, ['session_days' => 0, 'action_session_ttl_seconds' => 300]), function ($tok) {
     return [
@@ -730,6 +768,7 @@ pass23_evaluate_request([
     'scheme' => 'https',
     'host' => 'shop.example.com.au',
     'peer_ip' => '1.128.42.10',
+    'cookies' => $wp_state_cookies,
     'post' => ['pass_token' => 'tok_cb_geo', 'next' => '/wp-admin'],
 ], $policy_with_geo, $config, function () {
     return ['valid' => true, 'user_id' => 'usr_cb_geo', 'country' => 'AU', 'kyc_lane' => 'default_id_sms', 'kyc_strength' => 'standard'];
@@ -824,6 +863,7 @@ $hwk_cb = pass23_evaluate_request([
     'scheme' => 'https',
     'host' => 'shop.example.com.au',
     'headers' => ['CF-IPCountry' => 'AU'],
+    'cookies' => $wp_state_cookies,
     'post' => ['pass_token' => 'tok_hwk', 'next' => '/vault/keys'],
 ], $hwk_policy, $config, function () {
     return ['valid' => true, 'user_id' => 'usr_hwk', 'country' => 'AU', 'kyc_lane' => 'strong_id_sms_bank', 'kyc_strength' => 'strong', 'hardware_key_verified' => true];
@@ -1011,4 +1051,252 @@ assert_same('match', $wp_hwk_email_res['claims']['records_match_status'], 'Prese
 assert_same('alice@shop.example.com.au', $wp_hwk_email_res['claims']['email'], 'Preserves email claim');
 assert_true($wp_hwk_email_res['claims']['email_verified'] === true, 'Preserves email_verified claim');
 
-echo "All 25 WordPress 23Pass Guard test groups passed!\n";
+// 26. MED-07: Tightened JSON callback Sec-Fetch-Site / Origin check
+$cb_verifier_ok = function () {
+    return ['valid' => true, 'user_id' => 'usr_wp_med07', 'country' => 'AU', 'kyc_lane' => 'default_id_sms', 'kyc_strength' => 'standard'];
+};
+$wp_cb_samesite = pass23_evaluate_request([
+    'method' => 'POST',
+    'path' => '/__23pass/callback',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => [
+        'Content-Type' => 'application/json',
+        'Sec-Fetch-Site' => 'same-site',
+        'Origin' => 'https://sub.shop.example.com.au',
+    ],
+    'body' => json_encode(['pass_token' => 'tok_ss', 'next' => '/wp-admin']),
+], $policy, $config, $cb_verifier_ok);
+assert_same(403, $wp_cb_samesite['status'], 'MED-07: same-site subdomain JSON callback without state cookie rejected 403');
+
+$wp_cb_bare_json = pass23_evaluate_request([
+    'method' => 'POST',
+    'path' => '/__23pass/callback',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['Content-Type' => 'application/json'],
+    'body' => json_encode(['pass_token' => 'tok_bare', 'next' => '/wp-admin']),
+], $policy, $config, $cb_verifier_ok);
+assert_same(403, $wp_cb_bare_json['status'], 'MED-07: JSON callback missing Sec-Fetch-Site & Origin rejected 403');
+
+$wp_cb_same_origin = pass23_evaluate_request([
+    'method' => 'POST',
+    'path' => '/__23pass/callback',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['Content-Type' => 'application/json', 'Sec-Fetch-Site' => 'same-origin'],
+    'body' => json_encode(['pass_token' => 'tok_so', 'next' => '/wp-admin']),
+], $policy, $config, $cb_verifier_ok);
+assert_same(303, $wp_cb_same_origin['status'], 'MED-07: Sec-Fetch-Site: same-origin JSON callback succeeds');
+
+$wp_cb_origin_match = pass23_evaluate_request([
+    'method' => 'POST',
+    'path' => '/__23pass/callback',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['Content-Type' => 'application/json', 'Origin' => 'https://shop.example.com.au'],
+    'body' => json_encode(['pass_token' => 'tok_orig', 'next' => '/wp-admin']),
+], $policy, $config, $cb_verifier_ok);
+assert_same(303, $wp_cb_origin_match['status'], 'MED-07: absent Sec-Fetch-Site with exact canonical Origin succeeds');
+
+// 27. MED-08: Uncollapsed matrix-param & encoded dot-segment matching on protect_listed
+assert_same('/wp-admin/..;x/options.php', pass23_normalize_uncollapsed_pathname('/wp-admin/..;x/options.php/'), 'MED-08 uncollapsed matrix path');
+$wp_matrix_bypass = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/wp-admin/..;x/options.php',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'AU', 'Accept' => 'application/json'],
+], $policy, array_merge($config, ['trusted_geo_provider' => 'cloudflare']));
+assert_same('respond', $wp_matrix_bypass['action'], 'MED-08: /wp-admin/..;x/options.php still matches /wp-admin/*');
+
+$wp_encoded_dot = pass23_evaluate_request([
+    'method' => 'POST',
+    'path' => '/wp-json/shop/%2e%2e/order',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'US', 'Accept' => 'application/json'],
+], $policy, array_merge($config, ['trusted_geo_provider' => 'cloudflare']));
+assert_same('respond', $wp_encoded_dot['action'], 'MED-08: /wp-json/shop/%2e%2e/order still matches /wp-json/shop/*');
+
+// 28. MED-09: auto mode under fail_open=true + geo lookup outage & callback geo outage
+$policy_med09 = array_merge($policy_with_geo, ['fail_open' => true]);
+$null_geo_fn = function () {
+    return null;
+};
+$wp_auto_fo = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/checkout/cart',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'peer_ip' => '1.128.42.19',
+    'headers' => ['CF-IPCountry' => 'AU', 'Accept' => 'text/html'],
+], $policy_med09, array_merge($config, ['fail_open' => true]), null, $null_geo_fn);
+assert_same('respond', $wp_auto_fo['action'], 'MED-09: auto mode with fail_open=true does not forge domestic_fastpath on geo outage');
+assert_contains('reason=geo_unverified', $wp_auto_fo['headers']['Location'], 'MED-09: redirect carries reason=geo_unverified');
+
+$wp_cb_geo_outage = pass23_evaluate_request([
+    'method' => 'POST',
+    'path' => '/__23pass/callback',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'peer_ip' => '1.128.42.19',
+    'headers' => ['Content-Type' => 'application/json', 'Sec-Fetch-Site' => 'same-origin', 'CF-IPCountry' => 'AU'],
+    'body' => json_encode(['pass_token' => 'tok_cb_outage', 'next' => '/wp-admin']),
+], $policy_with_geo, $config, $cb_verifier_ok, $null_geo_fn);
+assert_same(303, $wp_cb_geo_outage['status'], 'MED-09: callback completes during geo outage');
+$cb_outage_claims = pass23_verify_cookie_value($wp_cb_geo_outage['cookie']['value'], $config['secret_key'], 'shop.example.com.au', $config['now']);
+assert_true(is_array($cb_outage_claims) && !isset($cb_outage_claims['session_country']), 'MED-09: callback resets cb_country=XX on geo outage (no spoofed session_country=AU)');
+
+// 29. MED-10: WordPress REST API HTTP method override (?_method= & X-HTTP-Method-Override) on POST
+$method_policy = array_merge($policy, [
+    'protected_routes' => [
+        ['pattern' => '/wp-json/wp/v2/users/*', 'methods' => ['DELETE', 'PUT'], 'gate_policy' => 'all_traffic', 'min_identity_strength' => 'strong', 'unauth_action' => 'block_403'],
+    ],
+]);
+$wp_override_qs = pass23_evaluate_request([
+    'method' => 'POST',
+    'path' => '/wp-json/wp/v2/users/1',
+    'query_string' => '_method=DELETE',
+    'query' => ['_method' => 'DELETE'],
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'AU', 'Accept' => 'application/json'],
+], $method_policy, array_merge($config, ['trusted_geo_provider' => 'cloudflare']));
+assert_same('respond', $wp_override_qs['action'], 'MED-10: POST ?_method=DELETE caught by DELETE rule');
+assert_same(403, $wp_override_qs['status'], 'MED-10: POST ?_method=DELETE enforces block_403');
+
+$wp_override_hdr = pass23_evaluate_request([
+    'method' => 'POST',
+    'path' => '/wp-json/wp/v2/users/1',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'AU', 'X-HTTP-Method-Override' => 'PUT', 'Accept' => 'application/json'],
+], $method_policy, array_merge($config, ['trusted_geo_provider' => 'cloudflare']));
+assert_same('respond', $wp_override_hdr['action'], 'MED-10: POST X-HTTP-Method-Override: PUT caught by PUT rule');
+assert_same(403, $wp_override_hdr['status'], 'MED-10: POST X-HTTP-Method-Override: PUT enforces block_403');
+
+// 30. MED-11: Multi-rule strictest-wins merge (inherited min_identity_strength, min_age, block_403 rank)
+$merge_policy = [
+    'version' => 1,
+    'site_key' => 'pk_live_wp_merge',
+    'hostname' => 'shop.example.com.au',
+    'status' => 'active',
+    'mode' => 'enforce',
+    'route_strategy' => 'protect_listed',
+    'gate_policy' => 'foreign_only',
+    'min_identity_strength' => 'strong',
+    'min_age' => 18,
+    'age_require_id' => true,
+    'protected_routes' => [
+        ['pattern' => '/public/*', 'methods' => [], 'gate_policy' => 'foreign_only', 'min_identity_strength' => 'lite', 'min_age' => null, 'unauth_action' => 'redirect'],
+        ['pattern' => '/wp-json/vip/*', 'methods' => [], 'gate_policy' => 'all_traffic', 'unauth_action' => 'block_403'],
+        ['pattern' => '/wp-json/*', 'methods' => [], 'gate_policy' => 'foreign_only', 'min_age' => 21, 'unauth_action' => 'json_401'],
+    ],
+];
+$merged_direct = pass23_merge_protected_route_rules($merge_policy['protected_routes'], $merge_policy);
+assert_same('all_traffic', $merged_direct['gate_policy'], 'MED-11: merge preserves all_traffic');
+assert_same('strong', $merged_direct['min_identity_strength'], 'MED-11: omitted rule strength resolves against policy strong (not lite)');
+assert_same(21, $merged_direct['min_age'], 'MED-11: min_age merges max non-null (21 beats null and site 18)');
+assert_same('block_403', $merged_direct['unauth_action'], 'MED-11: unauth_action ranks block_403 above json_401 and redirect');
+
+// When one rule sets min_age => null and another omits min_age, omitted rule inherits site min_age => 18
+$merged_inherit_age = pass23_merge_protected_route_rules([
+    ['pattern' => '/a/*', 'min_age' => null, 'unauth_action' => 'auto'],
+    ['pattern' => '/b/*', 'unauth_action' => 'auto'],
+], $merge_policy);
+assert_same(18, $merged_inherit_age['min_age'], 'MED-11: omitted min_age inherits policy min_age=18 over sibling null');
+
+// Only when ALL matched rules explicitly set min_age => null does merged min_age stay null
+$merged_all_null = pass23_merge_protected_route_rules([
+    ['pattern' => '/a/*', 'min_age' => null, 'unauth_action' => 'auto'],
+    ['pattern' => '/b/*', 'min_age' => null, 'unauth_action' => 'auto'],
+], $merge_policy);
+assert_same(null, $merged_all_null['min_age'], 'MED-11: min_age stays null when ALL matched rules set null');
+
+// End-to-end WordPress multi-rule merge check via ?rest_route=/vip/items on /public/home
+$wp_merge_e2e = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/public/home',
+    'query_string' => 'rest_route=/vip/items',
+    'query' => ['rest_route' => '/vip/items'],
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'AU', 'Accept' => 'text/html'],
+], $merge_policy, array_merge($config, ['trusted_geo_provider' => 'cloudflare']));
+assert_same('respond', $wp_merge_e2e['action'], 'MED-11 e2e: multi-rule request gated');
+assert_same(403, $wp_merge_e2e['status'], 'MED-11 e2e: block_403 wins over redirect and json_401');
+$wp_merge_body = json_decode($wp_merge_e2e['body'], true);
+assert_same(21, $wp_merge_body['required_min_age'], 'MED-11 e2e: merged required_min_age=21 enforced');
+
+// 31. Cross-site HTML callback same-origin retry (Brave iOS / Safari ITP) + 30m state TTL + Login CSRF defense
+assert_same(1800, PASS23_CALLBACK_STATE_TTL_SECONDS, 'Callback state TTL is 1800 seconds (30 minutes)');
+$wp_cb_verify_calls = 0;
+$wp_cb_verify_fn = function ($tok, $host, $strength) use (&$wp_cb_verify_calls) {
+    $wp_cb_verify_calls += 1;
+    return [
+        'valid' => true,
+        'user_id' => 'usr_wp_brave',
+        'kyc_lane' => 'default_id_hardened',
+        'kyc_strength' => 'standard',
+        'country' => 'AU',
+    ];
+};
+$wp_cb_config = array_merge($config, ['trusted_geo_provider' => 'cloudflare']);
+$wp_cb_jwt = 'eyJhbGciOiJFUzI1NiJ9.' . pass23_base64url_encode(json_encode(['kyc_lane' => 'default_id_hardened'])) . '.sig_wp_012345';
+$wp_cb_bounce = pass23_evaluate_request([
+    'method' => 'POST',
+    'path' => '/__23pass/callback',
+    'post' => ['pass_token' => $wp_cb_jwt, 'next' => '/wp-admin/index.php'],
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => [
+        'Content-Type' => 'application/x-www-form-urlencoded',
+        'Accept' => 'text/html',
+        'Sec-Fetch-Site' => 'cross-site',
+        'Sec-Fetch-Dest' => 'document',
+        'CF-IPCountry' => 'AU',
+    ],
+], $policy, $wp_cb_config, $wp_cb_verify_fn);
+assert_same(200, $wp_cb_bounce['status'], 'Cross-site HTML POST missing state cookie emits 200 same-origin retry');
+assert_same(0, $wp_cb_verify_calls, 'Same-origin retry does NOT burn remote verify_token_fn JTI');
+assert_contains('name="cb_retry" value="1"', $wp_cb_bounce['body'], 'Bounce form sets cb_retry=1');
+
+$wp_cb_state = pass23_sign_callback_state_cookie($config['secret_key'], 'shop.example.com.au', $config['now']);
+$wp_cb_retry_ok = pass23_evaluate_request([
+    'method' => 'POST',
+    'path' => '/__23pass/callback',
+    'post' => ['pass_token' => $wp_cb_jwt, 'next' => '/wp-admin/index.php', 'cb_retry' => '1'],
+    'cookies' => [PASS23_CALLBACK_STATE_COOKIE_NAME => $wp_cb_state],
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => [
+        'Content-Type' => 'application/x-www-form-urlencoded',
+        'Accept' => 'text/html',
+        'Sec-Fetch-Site' => 'same-origin',
+        'Sec-Fetch-Dest' => 'document',
+        'CF-IPCountry' => 'AU',
+    ],
+], $policy, $wp_cb_config, $wp_cb_verify_fn);
+assert_same(303, $wp_cb_retry_ok['status'], 'Same-origin retry with state cookie succeeds with 303');
+assert_same(1, $wp_cb_verify_calls, 'Remote verify_token_fn called once on same-origin retry');
+
+$wp_cb_csrf_fail = pass23_evaluate_request([
+    'method' => 'POST',
+    'path' => '/__23pass/callback',
+    'post' => ['pass_token' => $wp_cb_jwt, 'next' => '/wp-admin/index.php', 'cb_retry' => '1'],
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => [
+        'Content-Type' => 'application/x-www-form-urlencoded',
+        'Accept' => 'text/html',
+        'Sec-Fetch-Site' => 'same-origin',
+        'Sec-Fetch-Dest' => 'document',
+        'CF-IPCountry' => 'AU',
+    ],
+], $policy, $wp_cb_config, $wp_cb_verify_fn);
+assert_same(403, $wp_cb_csrf_fail['status'], 'Same-origin retry STILL missing state cookie rejected 403');
+assert_same(null, $wp_cb_csrf_fail['cookie'], 'Rejected callback sets zero session cookie');
+assert_contains('href="/wp-admin/index.php"', $wp_cb_csrf_fail['body'], 'Browser HTML 403 offers recovery link to next path');
+
+echo "All 31 WordPress 23Pass Guard test groups passed!\n";
