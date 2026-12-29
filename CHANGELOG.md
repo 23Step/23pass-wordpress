@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.6.0 — 2026-12-29
+
+- **Separate Physical IP & Document Country Filters:** Added `allowed_physical_countries` route/site enforcement separated from `allowed_countries` (document issuing countries), failing closed on empty or disjoint rule intersections.
+- **Biometric Standardization:** Standardized `default_id_biometric` and `allow_biometric` (replacing legacy `default_id_hardened` / `allow_id_only_hardened`).
+- **Security hardening (Internal Pentest #1 & #2):** Preserved Cloudflare Tor sentinel `'T1'` in geo-jump revocation, enforced `X-Forwarded-Host` pinning against the site's registered policy hostname/subdomains even when `trust_forwarded_host` is enabled, failed closed on missing callback state cookies before calling `/api/v1/verify`, and rejected callback responses missing a valid `user_id`.
+
 ## 2.5.0 — 2026-12-26
 
 - Added privacy-preserving batched route/action metrics reporting (`POST /api/v1/sdk/metrics`) and aligned Site Guard (Route Guard & Action Guard) terminology.
