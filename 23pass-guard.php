@@ -3,7 +3,7 @@
  * Plugin Name: 23Pass™ Australian Identity Guard
  * Plugin URI: https://github.com/23Step/23pass-wordpress
  * Description: Zero-DNS Site Guard (Route Guard middleware & Action Guard) + 23Pass™ Login (OIDC + PKCE) for WordPress and WooCommerce, synced live with the 23Pass Dashboard.
- * Version: 2.5.0
+ * Version: 2.6.0
  * Requires at least: 6.0
  * Requires PHP: 7.4
  * Author: 23Pass
@@ -38,7 +38,7 @@ if (!defined('PASS23_CALLBACK_PATH')) {
     define('PASS23_CALLBACK_PATH', '/__23pass/callback');
 }
 if (!defined('PASS23_SDK_VERSION')) {
-    define('PASS23_SDK_VERSION', '2.5.0');
+    define('PASS23_SDK_VERSION', '2.6.0');
 }
 if (!defined('PASS23_DEFAULT_ACTION_SESSION_TTL_SECONDS')) {
     define('PASS23_DEFAULT_ACTION_SESSION_TTL_SECONDS', 900);
@@ -298,6 +298,22 @@ function pass23_merge_protected_route_rules($matched_rules, $policy) {
     $policy_gate = (($policy['gate_policy'] ?? 'foreign_only') === 'all_traffic') ? 'all_traffic' : 'foreign_only';
     $policy_strength = pass23_normalize_strength($policy['min_identity_strength'] ?? 'standard', 'standard');
     $policy_hwk = !empty($policy['require_hardware_key']);
+    $policy_biometric_only = !empty($policy['biometric_only']);
+    $policy_countries = (isset($policy['allowed_countries']) && is_array($policy['allowed_countries']) && !empty($policy['allowed_countries']))
+        ? array_values(array_filter(array_map(function ($c) { return is_string($c) ? strtoupper(trim($c)) : ''; }, $policy['allowed_countries'])))
+        : ['AU'];
+    if (empty($policy_countries)) {
+        $policy_countries = ['AU'];
+    }
+    $policy_physical_countries = (isset($policy['allowed_physical_countries']) && is_array($policy['allowed_physical_countries']) && !empty($policy['allowed_physical_countries']))
+        ? array_values(array_filter(array_map(function ($c) { return is_string($c) ? strtoupper(trim($c)) : ''; }, $policy['allowed_physical_countries'])))
+        : ['*'];
+    if (empty($policy_physical_countries)) {
+        $policy_physical_countries = ['*'];
+    }
+    $policy_email_hash = (isset($policy['email_policy_hash']) && is_string($policy['email_policy_hash']) && trim($policy['email_policy_hash']) !== '')
+        ? trim($policy['email_policy_hash'])
+        : null;
     $policy_min_age = (isset($policy['min_age']) && is_int($policy['min_age']) && $policy['min_age'] >= 1 && $policy['min_age'] <= 120)
         ? $policy['min_age']
         : null;
@@ -306,6 +322,10 @@ function pass23_merge_protected_route_rules($matched_rules, $policy) {
     $merged_strength = 'lite';
     $merged_strength_rank = 0;
     $merged_hwk = false;
+    $merged_biometric_only = false;
+    $merged_countries = null;
+    $merged_physical_countries = null;
+    $merged_email_hash = null;
     $merged_scopes = [];
     $max_min_age = null;
     $all_explicit_null_age = true;
@@ -332,6 +352,47 @@ function pass23_merge_protected_route_rules($matched_rules, $policy) {
             : $policy_hwk;
         if ($eff_hwk) {
             $merged_hwk = true;
+        }
+
+        $eff_bio = (array_key_exists('biometric_only', $r) && $r['biometric_only'] !== null)
+            ? (bool) $r['biometric_only']
+            : $policy_biometric_only;
+        if ($eff_bio) {
+            $merged_biometric_only = true;
+        }
+
+        $eff_countries = (isset($r['allowed_countries']) && is_array($r['allowed_countries']))
+            ? array_values(array_filter(array_map(function ($c) { return is_string($c) ? strtoupper(trim($c)) : ''; }, $r['allowed_countries'])))
+            : $policy_countries;
+        if ($merged_countries === null) {
+            $merged_countries = $eff_countries;
+        } elseif (in_array('*', $merged_countries, true)) {
+            $merged_countries = $eff_countries;
+        } elseif (!in_array('*', $eff_countries, true)) {
+            // HIGH-09: Preserve empty intersection [] (fail-closed deny-all) instead of falling back to ['AU'].
+            $merged_countries = array_values(array_intersect($merged_countries, $eff_countries));
+        }
+
+        $eff_physical = (isset($r['allowed_physical_countries']) && is_array($r['allowed_physical_countries']))
+            ? array_values(array_filter(array_map(function ($c) { return is_string($c) ? strtoupper(trim($c)) : ''; }, $r['allowed_physical_countries'])))
+            : $policy_physical_countries;
+        if ($merged_physical_countries === null) {
+            $merged_physical_countries = $eff_physical;
+        } elseif (in_array('*', $merged_physical_countries, true)) {
+            $merged_physical_countries = $eff_physical;
+        } elseif (!in_array('*', $eff_physical, true)) {
+            $merged_physical_countries = array_values(array_intersect($merged_physical_countries, $eff_physical));
+        }
+
+        if (array_key_exists('email_policy_hash', $r)) {
+            $eff_eh = (is_string($r['email_policy_hash']) && trim($r['email_policy_hash']) !== '')
+                ? trim($r['email_policy_hash'])
+                : null;
+        } else {
+            $eff_eh = $policy_email_hash;
+        }
+        if ($eff_eh !== null && $merged_email_hash === null) {
+            $merged_email_hash = $eff_eh;
         }
 
         if (is_array($r['required_scopes'] ?? null)) {
@@ -371,6 +432,14 @@ function pass23_merge_protected_route_rules($matched_rules, $policy) {
     $matched_rule['gate_policy'] = $merged_gate;
     $matched_rule['min_identity_strength'] = $merged_strength;
     $matched_rule['require_hardware_key'] = $merged_hwk;
+    $matched_rule['biometric_only'] = $merged_biometric_only;
+    if ($merged_countries !== null) {
+        $matched_rule['allowed_countries'] = $merged_countries;
+    }
+    if ($merged_physical_countries !== null) {
+        $matched_rule['allowed_physical_countries'] = $merged_physical_countries;
+    }
+    $matched_rule['email_policy_hash'] = $merged_email_hash;
     if (!empty($merged_scopes)) {
         $matched_rule['required_scopes'] = $merged_scopes;
     } else {
@@ -626,7 +695,7 @@ function pass23_is_ip_in_allowlist($client_ip, $allowlist) {
 function pass23_is_interactive_lane($lane) {
     return in_array(
         $lane,
-        ['default_id_sms', 'default_id_bank', 'default_id_hardened', 'lite_sms', 'lite_bank', 'strong_id_sms_bank'],
+        ['default_id_sms', 'default_id_bank', 'default_id_biometric', 'lite_sms', 'lite_bank', 'strong_id_sms_bank'],
         true
     );
 }
@@ -673,7 +742,8 @@ function pass23_read_valid_iso_country($raw) {
         return null;
     }
     $val = strtoupper(trim($raw));
-    return preg_match('/^[A-Z]{2}$/', $val) ? $val : null;
+    // HIGH-06: Preserve Cloudflare Tor sentinel 'T1' so Tor replay triggers geo-jump revocation.
+    return preg_match('/^(?:[A-Z]{2}|T1)$/', $val) ? $val : null;
 }
 
 function pass23_parse_positive_int($raw) {
@@ -981,20 +1051,32 @@ function pass23_resolve_effective_scheme_and_host(
 
     $trusted_host_applied = false;
     if ($raw_fwd_host !== '' && pass23_is_safe_host_header($raw_fwd_host)) {
-        if ($trust_forwarded_host) {
-            if (!$is_policy_non_local || !pass23_is_local_hostname($raw_fwd_host)) {
-                $eff_host = $raw_fwd_host;
-                $trusted_host_applied = true;
-            }
-        } elseif (is_string($policy_hostname) && $policy_hostname !== '') {
+        $matches_policy_or_subdomain = false;
+        if (is_string($policy_hostname) && $policy_hostname !== '') {
             $norm_fwd = pass23_normalize_hostname($raw_fwd_host);
             $norm_policy = pass23_normalize_hostname($policy_hostname);
             $bare_fwd = preg_replace('/^www\./', '', $norm_fwd);
             $bare_policy = preg_replace('/^www\./', '', $norm_policy);
-            if ($norm_fwd === $norm_policy || $bare_fwd === $bare_policy) {
+            $suffix = '.' . $bare_policy;
+            $matches_policy_or_subdomain = (
+                $norm_fwd === $norm_policy ||
+                $bare_fwd === $bare_policy ||
+                (strlen($norm_fwd) > strlen($suffix) && substr($norm_fwd, -strlen($suffix)) === $suffix)
+            );
+        }
+        if ($trust_forwarded_host) {
+            // MED-20: Even with trust_forwarded_host=true, reject spoofed X-Forwarded-Host
+            // values outside the site's registered policy hostname / subdomains.
+            if (
+                (!is_string($policy_hostname) || $policy_hostname === '' || $matches_policy_or_subdomain) &&
+                (!$is_policy_non_local || !pass23_is_local_hostname($raw_fwd_host))
+            ) {
                 $eff_host = $raw_fwd_host;
                 $trusted_host_applied = true;
             }
+        } elseif (is_string($policy_hostname) && $policy_hostname !== '' && $matches_policy_or_subdomain) {
+            $eff_host = $raw_fwd_host;
+            $trusted_host_applied = true;
         }
     }
 
@@ -1620,6 +1702,22 @@ function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = 
             return pass23_build_same_origin_callback_retry_response($token, $next_path);
         }
 
+        // Fail closed BEFORE calling remote /api/v1/verify for real compact JWT tokens so
+        // unauthenticated callback probes without the state cookie never burn a victim's single-use JTI.
+        if (
+            $missing_required_state_cookie &&
+            pass23_is_compact_jwt_syntax($token) &&
+            !pass23_is_break_glass_lane((string) (pass23_peek_unverified_jwt_lane($token) ?? ''))
+        ) {
+            return pass23_build_callback_state_error_response(
+                'missing_callback_state',
+                'Missing required callback state cookie (restart verification from the protected site)',
+                $next_path,
+                $expected_host,
+                $is_html_browser_nav
+            );
+        }
+
         $check = is_callable($verify_token_fn)
             ? call_user_func($verify_token_fn, $token, $expected_host, 'lite', $geo['client_ip'])
             : ['valid' => false, 'code' => 'no_verifier', 'error' => 'Token verifier unavailable'];
@@ -1778,8 +1876,21 @@ function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = 
             }
         }
         $cb_is_au_vpn = $cb_country === 'AU' && $cb_block_au_vpns && ($cb_edge_is_au_vpn || $cb_matched_vpn);
+        $cb_user_id = isset($check['user_id']) && is_string($check['user_id']) ? trim($check['user_id']) : '';
+        if ($cb_user_id === '') {
+            return [
+                'action' => 'respond',
+                'status' => 403,
+                'headers' => ['Content-Type' => 'application/json', 'Cache-Control' => 'no-store'],
+                'body' => json_encode([
+                    'error' => 'Verification response did not contain a valid user identifier',
+                    'code' => 'missing_user_id',
+                ]),
+                'cookie' => null,
+            ];
+        }
         $cookie_claims = [
-            'sub' => (string) ($check['user_id'] ?? 'verified'),
+            'sub' => $cb_user_id,
             'aud' => $expected_host,
             'country' => (string) ($check['country'] ?? 'AU'),
             'lane' => $lane,
@@ -1790,6 +1901,14 @@ function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = 
         ];
         if (($check['hardware_key_verified'] ?? false) === true) {
             $cookie_claims['hwk'] = true;
+        }
+        $cb_rms = $check['records_match_status'] ?? null;
+        if ($lane !== 'break_glass_unverified' && in_array($cb_rms, ['none', 'no_match', 'close_match', 'match'], true)) {
+            $cookie_claims['records_match_status'] = $cb_rms;
+        }
+        $cb_email_hash = isset($check['email_policy_hash']) && is_string($check['email_policy_hash']) ? trim($check['email_policy_hash']) : '';
+        if ($lane !== 'break_glass_unverified' && $cb_email_hash !== '') {
+            $cookie_claims['email_policy_hash'] = $cb_email_hash;
         }
         if ($lane !== 'break_glass_unverified' && isset($check['scopes']) && is_array($check['scopes']) && !empty($check['scopes'])) {
             $clean_scopes = [];
@@ -1809,7 +1928,8 @@ function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = 
                 $cookie_claims['break_glass_code'] = trim($check['break_glass_code']);
             }
         }
-        if (!$cb_geo_conflict && $cb_country !== 'XX' && preg_match('/^[A-Z]{2}$/', $cb_country) === 1) {
+        // MED-19: Preserve Tor sentinel 'T1' when sealing session_country.
+        if (!$cb_geo_conflict && $cb_country !== 'XX' && preg_match('/^(?:[A-Z]{2}|T1)$/', $cb_country) === 1) {
             $cookie_claims['session_country'] = $cb_country;
             if ($cb_country === 'AU' && $cb_is_au_vpn) {
                 $cookie_claims['session_au_vpn'] = true;
@@ -2155,6 +2275,47 @@ function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = 
         ? (bool) $matched_rule['require_hardware_key']
         : !empty($policy['require_hardware_key']);
 
+    // HIGH-09: Honor explicit empty arrays [] from disjoint overlapping rules as fail-closed deny-all.
+    $raw_allowed_countries = (is_array($matched_rule) && isset($matched_rule['allowed_countries']) && is_array($matched_rule['allowed_countries']))
+        ? $matched_rule['allowed_countries']
+        : ((isset($policy['allowed_countries']) && is_array($policy['allowed_countries']))
+            ? $policy['allowed_countries']
+            : ['AU']);
+    $effective_allowed_countries = array_values(array_filter(array_map(function ($c) {
+        return is_string($c) ? strtoupper(trim($c)) : '';
+    }, $raw_allowed_countries)));
+    if (empty($effective_allowed_countries)) {
+        $effective_allowed_countries = ['AU'];
+    }
+
+    $raw_allowed_physical = (is_array($matched_rule) && isset($matched_rule['allowed_physical_countries']) && is_array($matched_rule['allowed_physical_countries']))
+        ? $matched_rule['allowed_physical_countries']
+        : ((isset($policy['allowed_physical_countries']) && is_array($policy['allowed_physical_countries']) && !empty($policy['allowed_physical_countries']))
+            ? $policy['allowed_physical_countries']
+            : ['*']);
+    $effective_allowed_physical_countries = array_values(array_filter(array_map(function ($c) {
+        return is_string($c) ? strtoupper(trim($c)) : '';
+    }, $raw_allowed_physical)));
+    if (empty($effective_allowed_physical_countries) && !(is_array($matched_rule) && isset($matched_rule['allowed_physical_countries']))) {
+        $effective_allowed_physical_countries = ['*'];
+    }
+
+    if (is_array($matched_rule) && array_key_exists('email_policy_hash', $matched_rule)) {
+        $raw_email_hash = $matched_rule['email_policy_hash'];
+    } else {
+        $raw_email_hash = $policy['email_policy_hash'] ?? null;
+    }
+    $effective_email_policy_hash = (is_string($raw_email_hash) && trim($raw_email_hash) !== '')
+        ? trim($raw_email_hash)
+        : null;
+
+    $effective_biometric_only = (is_array($matched_rule) && array_key_exists('biometric_only', $matched_rule) && $matched_rule['biometric_only'] !== null)
+        ? (bool) $matched_rule['biometric_only']
+        : !empty($policy['biometric_only']);
+    $effective_required_strength = ($effective_biometric_only && $required_strength === 'lite')
+        ? 'standard'
+        : $required_strength;
+
     $provider_norm = strtolower(trim($trusted_geo_provider));
     if ($provider_norm === '') {
         $provider_norm = 'auto';
@@ -2164,6 +2325,7 @@ function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = 
     $resolved_asns = $geo['asns'];
     $edge_is_au_vpn = !empty($geo['edge_header_au_vpn']);
     $geo_lookup_failed_closed = false;
+    $edge_geo_lookup_errored = false;
     $fail_closed_on_geo_error = !empty($config['fail_closed_on_geo_lookup_error']);
     $block_au_vpns = array_key_exists('block_au_vpns', $policy) ? (bool) $policy['block_au_vpns'] : true;
     $geo_token = trim((string) ($policy['geo_token'] ?? ''));
@@ -2212,6 +2374,9 @@ function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = 
         ) {
             $resolved_country = 'XX';
             $geo_lookup_failed_closed = true;
+            if ($provider_norm === 'edge' || $provider_norm === 'auto') {
+                $edge_geo_lookup_errored = true;
+            }
         }
     }
 
@@ -2243,6 +2408,57 @@ function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = 
     //    monotonic strength & hardware-key enforcement
     $allow_dev_cookie = $allow_insecure_local ||
         ($eff_scheme === 'http' && pass23_is_local_hostname($eff_host) && pass23_is_local_hostname($expected_host));
+    if (!in_array('*', $effective_allowed_physical_countries, true)) {
+        $phys_ok = (
+            !$resolved_geo_conflict &&
+            preg_match('/^[A-Z]{2}$/', $resolved_country) === 1 &&
+            $resolved_country !== 'XX' &&
+            in_array($resolved_country, $effective_allowed_physical_countries, true)
+        );
+        if (!$phys_ok) {
+            if (($policy['mode'] ?? 'enforce') === 'monitor') {
+                return [
+                    'action' => 'allow',
+                    'cookie' => null,
+                    'metrics_meta' => [
+                        'route' => $route_label,
+                        'country' => $resolved_country,
+                        'reason' => 'foreign',
+                        'is_callback' => false,
+                    ],
+                    'context' => [
+                        'verified' => false,
+                        'decision' => 'monitor_would_gate',
+                        'country' => $resolved_country,
+                        'asn' => $effective_asn,
+                        'route' => $route_label,
+                    ],
+                ];
+            }
+            return [
+                'action' => 'respond',
+                'status' => 403,
+                'headers' => [
+                    'Content-Type' => 'application/json',
+                    'Cache-Control' => 'no-store',
+                    'X-23Pass-Block-Reason' => 'physical_country_not_allowed',
+                ],
+                'body' => json_encode([
+                    'error' => 'physical_country_not_allowed',
+                    'message' => 'Physical location (' . $resolved_country . ') is not permitted by this policy.',
+                    'allowed_physical_countries' => $effective_allowed_physical_countries,
+                    'country' => $resolved_country,
+                ]),
+                'cookie' => null,
+                'metrics_meta' => [
+                    'route' => $route_label,
+                    'country' => $resolved_country,
+                    'reason' => 'foreign',
+                    'is_callback' => false,
+                ],
+            ];
+        }
+    }
     $raw_cookie = (string) (
         $cookies[PASS23_SESSION_COOKIE_NAME]
         ?? ($allow_dev_cookie ? ($cookies[PASS23_DEV_SESSION_COOKIE_NAME] ?? '') : '')
@@ -2277,13 +2493,21 @@ function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = 
             }
             $bound_country = (string) ($claims['session_country'] ?? ($claims['country'] ?? 'AU'));
             $bound_on_au_vpn = !empty($claims['session_au_vpn']);
-            if ($resolved_geo_conflict) {
+            // MED-19: Treat Tor ('T1') as a geo-jump when entering/leaving Tor, while allowing
+            // legitimate Tor-bound sessions to continue on Tor without looping.
+            if (
+                $resolved_geo_conflict ||
+                ($bound_country !== 'XX' && !empty($edge_geo_lookup_errored)) ||
+                ($bound_country !== 'XX' && $bound_country !== 'T1' && $resolved_country === 'T1') ||
+                ($bound_country === 'T1' && $resolved_country !== 'XX' && $resolved_country !== 'T1')
+            ) {
                 $jumped = true;
             } elseif ($bound_country === 'AU') {
                 $jumped = ($resolved_country !== 'XX' && $resolved_country !== 'AU') || (!$bound_on_au_vpn && $is_au_vpn);
             } else {
                 $jumped = (
                     $bound_country !== 'XX' &&
+                    $bound_country !== 'T1' &&
                     $resolved_country !== 'XX' &&
                     $resolved_country !== $bound_country &&
                     !($resolved_country === 'AU' && !$is_au_vpn)
@@ -2402,35 +2626,50 @@ function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = 
                 if ($required_hardware_key && !$claim_hwk) {
                     $missing_hwk_from_session = true;
                 }
+                $claim_country = strtoupper(trim((string) ($claims['country'] ?? 'AU')));
+                if ($claim_country === '') {
+                    $claim_country = 'AU';
+                }
+                $country_satisfied = in_array('*', $effective_allowed_countries, true) || in_array($claim_country, $effective_allowed_countries, true);
+                $claim_email_hash = isset($claims['email_policy_hash']) && is_string($claims['email_policy_hash']) ? trim($claims['email_policy_hash']) : null;
+                $email_policy_satisfied = ($effective_email_policy_hash === null || $claim_email_hash === $effective_email_policy_hash);
+                $claim_rms_raw = $claims['records_match_status'] ?? null;
+                $claim_rms = in_array($claim_rms_raw, ['none', 'no_match', 'close_match', 'match'], true) ? $claim_rms_raw : null;
                 if (
                     !$is_revoked &&
                     !$jumped &&
-                    pass23_satisfies_strength($claim_strength, $required_strength) &&
+                    pass23_satisfies_strength($claim_strength, $effective_required_strength) &&
                     (!$required_hardware_key || $claim_hwk) &&
+                    $country_satisfied &&
+                    $email_policy_satisfied &&
                     empty($missing_for_route)
                 ) {
+                    $allow_ctx = [
+                        'verified' => true,
+                        'decision' => 'verified_cookie',
+                        'country' => $resolved_country !== 'XX' ? $resolved_country : (string) ($claims['country'] ?? 'AU'),
+                        'asn' => $effective_asn,
+                        'route' => $route_label,
+                        'lane' => (string) ($claims['lane'] ?? 'default_id_sms'),
+                        'strength' => $claim_strength,
+                        'hardware_key_verified' => $claim_hwk,
+                        'scopes' => $claim_scopes,
+                        'user_id' => (string) ($claims['sub'] ?? ''),
+                    ];
+                    if ($claim_rms !== null) {
+                        $allow_ctx['records_match_status'] = $claim_rms;
+                    }
                     return [
                         'action' => 'allow',
-                        'context' => [
-                            'verified' => true,
-                            'decision' => 'verified_cookie',
-                            'country' => $resolved_country !== 'XX' ? $resolved_country : (string) ($claims['country'] ?? 'AU'),
-                            'asn' => $effective_asn,
-                            'route' => $route_label,
-                            'lane' => (string) ($claims['lane'] ?? 'default_id_sms'),
-                            'strength' => $claim_strength,
-                            'hardware_key_verified' => $claim_hwk,
-                            'scopes' => $claim_scopes,
-                            'user_id' => (string) ($claims['sub'] ?? ''),
-                        ],
+                        'context' => $allow_ctx,
                     ];
                 }
             }
         }
     }
 
-    // 5. Domestic Australian residential fast-path (disabled whenever age/identity scopes are required)
-    if ($gate_policy === 'foreign_only' && empty($required_scopes) && !$resolved_geo_conflict && $resolved_country === 'AU' && !$is_au_vpn) {
+    // 5. Domestic Australian residential fast-path (disabled whenever age/identity scopes or Email Filter are required)
+    if ($gate_policy === 'foreign_only' && empty($required_scopes) && $effective_email_policy_hash === null && !$resolved_geo_conflict && $resolved_country === 'AU' && !$is_au_vpn) {
         return [
             'action' => 'allow',
             'cookie' => $clear_cookie,
@@ -3805,6 +4044,24 @@ function pass23_verify_login_id_token($id_token, $options, $http_get_fn = null) 
         if (pass23_verify_rs256_jwk($signing_input, $sig_bytes, $jwk)) {
             $sig_ok = true;
             break;
+        }
+    }
+    if (!$sig_ok && !isset($options['jwks'])) {
+        $refreshed = pass23_fetch_login_jwks($issuer, true, $http_get_fn);
+        // LOW-10: Iterate `$refreshed['keys']` (matching initial JWKS verification) instead of `$refreshed`.
+        if (is_array($refreshed) && !empty($refreshed['valid']) && !empty($refreshed['keys']) && is_array($refreshed['keys'])) {
+            $refreshed_keys = $refreshed['keys'];
+            $retry_candidates = ($kid !== null && $kid !== '')
+                ? array_values(array_filter($refreshed_keys, static function ($k) use ($kid) {
+                    return is_array($k) && isset($k['kid']) && $k['kid'] === $kid;
+                }))
+                : $refreshed_keys;
+            foreach ($retry_candidates as $jwk) {
+                if (pass23_verify_rs256_jwk($signing_input, $sig_bytes, $jwk)) {
+                    $sig_ok = true;
+                    break;
+                }
+            }
         }
     }
     if (!$sig_ok) {

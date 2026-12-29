@@ -1237,13 +1237,13 @@ $wp_cb_verify_fn = function ($tok, $host, $strength) use (&$wp_cb_verify_calls) 
     return [
         'valid' => true,
         'user_id' => 'usr_wp_brave',
-        'kyc_lane' => 'default_id_hardened',
+        'kyc_lane' => 'default_id_biometric',
         'kyc_strength' => 'standard',
         'country' => 'AU',
     ];
 };
 $wp_cb_config = array_merge($config, ['trusted_geo_provider' => 'cloudflare']);
-$wp_cb_jwt = 'eyJhbGciOiJFUzI1NiJ9.' . pass23_base64url_encode(json_encode(['kyc_lane' => 'default_id_hardened'])) . '.sig_wp_012345';
+$wp_cb_jwt = 'eyJhbGciOiJFUzI1NiJ9.' . pass23_base64url_encode(json_encode(['kyc_lane' => 'default_id_biometric'])) . '.sig_wp_012345';
 $wp_cb_bounce = pass23_evaluate_request([
     'method' => 'POST',
     'path' => '/__23pass/callback',
@@ -1296,7 +1296,118 @@ $wp_cb_csrf_fail = pass23_evaluate_request([
     ],
 ], $policy, $wp_cb_config, $wp_cb_verify_fn);
 assert_same(403, $wp_cb_csrf_fail['status'], 'Same-origin retry STILL missing state cookie rejected 403');
+assert_same(1, $wp_cb_verify_calls, 'Rejected CSRF probe without state cookie does NOT burn remote JTI');
 assert_same(null, $wp_cb_csrf_fail['cookie'], 'Rejected callback sets zero session cookie');
 assert_contains('href="/wp-admin/index.php"', $wp_cb_csrf_fail['body'], 'Browser HTML 403 offers recovery link to next path');
 
-echo "All 31 WordPress 23Pass Guard test groups passed!\n";
+// 32. SDK parity: email_policy_hash, allowed_countries, biometric_only, and records_match_status
+$wp_parity_policy = [
+    'hostname' => 'shop.example.com.au',
+    'mode' => 'enforce',
+    'route_strategy' => 'protect_listed',
+    'gate_policy' => 'foreign_only',
+    'min_identity_strength' => 'lite',
+    'block_au_vpns' => true,
+    'au_vpn_asns' => [],
+    'bypass_paths' => [],
+    'ip_allowlist' => [],
+    'protected_routes' => [
+        [
+            'pattern' => '/email-gated/*',
+            'methods' => ['GET'],
+            'gate_policy' => 'foreign_only',
+            'email_policy_hash' => 'efh_wp_123',
+            'unauth_action' => 'json_401',
+        ],
+        [
+            'pattern' => '/nz-au-only/*',
+            'methods' => ['GET'],
+            'gate_policy' => 'all_traffic',
+            'allowed_countries' => ['AU', 'NZ'],
+            'unauth_action' => 'json_401',
+        ],
+        [
+            'pattern' => '/bio-only/*',
+            'methods' => ['GET'],
+            'gate_policy' => 'all_traffic',
+            'min_identity_strength' => 'lite',
+            'biometric_only' => true,
+            'unauth_action' => 'json_401',
+        ],
+    ],
+];
+$wp_parity_cfg = array_merge($config, ['trusted_geo_provider' => 'cloudflare']);
+
+$wp_ef_fast = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/email-gated/docs',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'AU', 'Accept' => 'application/json'],
+], $wp_parity_policy, $wp_parity_cfg);
+assert_same('respond', $wp_ef_fast['action'], 'Active Email Filter disables AU domestic fast-path');
+assert_same(401, $wp_ef_fast['status'], 'Email Filter returns 401 for unverified AU visitor');
+
+$wp_ef_cookie_ok = pass23_sign_cookie_value([
+    'sub' => 'u_wp_ef',
+    'aud' => 'shop.example.com.au',
+    'country' => 'AU',
+    'lane' => 'default_id_sms',
+    'strength' => 'standard',
+    'email_policy_hash' => 'efh_wp_123',
+    'records_match_status' => 'match',
+    'iat' => $config['now'],
+    'exp' => $config['now'] + 3600,
+], $config['secret_key']);
+$wp_ef_ok = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/email-gated/docs',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'AU', 'Accept' => 'application/json'],
+    'cookies' => [PASS23_SESSION_COOKIE_NAME => $wp_ef_cookie_ok],
+], $wp_parity_policy, $wp_parity_cfg);
+assert_same('allow', $wp_ef_ok['action'], 'Matching email_policy_hash allows request');
+assert_same('match', $wp_ef_ok['context']['records_match_status'] ?? null, 'records_match_status surfaced on WP context');
+
+$wp_us_cookie = pass23_sign_cookie_value([
+    'sub' => 'u_wp_us',
+    'aud' => 'shop.example.com.au',
+    'country' => 'US',
+    'lane' => 'default_id_biometric',
+    'strength' => 'standard',
+    'iat' => $config['now'],
+    'exp' => $config['now'] + 3600,
+], $config['secret_key']);
+$wp_us_denied = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/nz-au-only/apply',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'US', 'Accept' => 'application/json'],
+    'cookies' => [PASS23_SESSION_COOKIE_NAME => $wp_us_cookie],
+], $wp_parity_policy, $wp_parity_cfg);
+assert_same('respond', $wp_us_denied['action'], 'allowed_countries rejects US cookie on AU/NZ route');
+assert_same(401, $wp_us_denied['status'], 'allowed_countries returns 401');
+
+$wp_lite_cookie = pass23_sign_cookie_value([
+    'sub' => 'u_wp_lite',
+    'aud' => 'shop.example.com.au',
+    'country' => 'AU',
+    'lane' => 'lite_sms',
+    'strength' => 'lite',
+    'iat' => $config['now'],
+    'exp' => $config['now'] + 3600,
+], $config['secret_key']);
+$wp_bio_denied = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/bio-only/vault',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'AU', 'Accept' => 'application/json'],
+    'cookies' => [PASS23_SESSION_COOKIE_NAME => $wp_lite_cookie],
+], $wp_parity_policy, $wp_parity_cfg);
+assert_same('respond', $wp_bio_denied['action'], 'biometric_only upgrades lite -> standard and rejects lite_sms cookie');
+assert_same(401, $wp_bio_denied['status'], 'biometric_only returns 401 for lite_sms cookie');
+
+echo "All 32 WordPress 23Pass Guard test groups passed!\n";
