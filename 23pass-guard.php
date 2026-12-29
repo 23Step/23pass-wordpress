@@ -299,18 +299,12 @@ function pass23_merge_protected_route_rules($matched_rules, $policy) {
     $policy_strength = pass23_normalize_strength($policy['min_identity_strength'] ?? 'standard', 'standard');
     $policy_hwk = !empty($policy['require_hardware_key']);
     $policy_biometric_only = !empty($policy['biometric_only']);
-    $policy_countries = (isset($policy['allowed_countries']) && is_array($policy['allowed_countries']) && !empty($policy['allowed_countries']))
+    $policy_countries = (isset($policy['allowed_countries']) && is_array($policy['allowed_countries']))
         ? array_values(array_filter(array_map(function ($c) { return is_string($c) ? strtoupper(trim($c)) : ''; }, $policy['allowed_countries'])))
         : ['AU'];
-    if (empty($policy_countries)) {
-        $policy_countries = ['AU'];
-    }
-    $policy_physical_countries = (isset($policy['allowed_physical_countries']) && is_array($policy['allowed_physical_countries']) && !empty($policy['allowed_physical_countries']))
+    $policy_physical_countries = (isset($policy['allowed_physical_countries']) && is_array($policy['allowed_physical_countries']))
         ? array_values(array_filter(array_map(function ($c) { return is_string($c) ? strtoupper(trim($c)) : ''; }, $policy['allowed_physical_countries'])))
         : ['*'];
-    if (empty($policy_physical_countries)) {
-        $policy_physical_countries = ['*'];
-    }
     $policy_email_hash = (isset($policy['email_policy_hash']) && is_string($policy['email_policy_hash']) && trim($policy['email_policy_hash']) !== '')
         ? trim($policy['email_policy_hash'])
         : null;
@@ -391,8 +385,13 @@ function pass23_merge_protected_route_rules($matched_rules, $policy) {
         } else {
             $eff_eh = $policy_email_hash;
         }
-        if ($eff_eh !== null && $merged_email_hash === null) {
-            $merged_email_hash = $eff_eh;
+        if ($eff_eh !== null) {
+            if ($merged_email_hash === null) {
+                $merged_email_hash = $eff_eh;
+            } elseif ($merged_email_hash !== $eff_eh) {
+                // MED-18: Fail closed when overlapping matched rules carry distinct email_policy_hash digests.
+                $merged_email_hash = '__pass23_conflicting_email_policy__';
+            }
         }
 
         if (is_array($r['required_scopes'] ?? null)) {
@@ -2275,28 +2274,29 @@ function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = 
         ? (bool) $matched_rule['require_hardware_key']
         : !empty($policy['require_hardware_key']);
 
-    // HIGH-09: Honor explicit empty arrays [] from disjoint overlapping rules as fail-closed deny-all.
-    $raw_allowed_countries = (is_array($matched_rule) && isset($matched_rule['allowed_countries']) && is_array($matched_rule['allowed_countries']))
-        ? $matched_rule['allowed_countries']
-        : ((isset($policy['allowed_countries']) && is_array($policy['allowed_countries']))
-            ? $policy['allowed_countries']
-            : ['AU']);
-    $effective_allowed_countries = array_values(array_filter(array_map(function ($c) {
-        return is_string($c) ? strtoupper(trim($c)) : '';
-    }, $raw_allowed_countries)));
-    if (empty($effective_allowed_countries)) {
+    // HIGH-09 / HIGH-14: Distinguish missing/non-array (defaults to ['AU'] / ['*']) from an explicit
+    // array [] (or array whose entries are all invalid) -> preserve [] as fail-closed deny-all.
+    if (is_array($matched_rule) && isset($matched_rule['allowed_countries']) && is_array($matched_rule['allowed_countries'])) {
+        $effective_allowed_countries = array_values(array_filter(array_map(function ($c) {
+            return is_string($c) ? strtoupper(trim($c)) : '';
+        }, $matched_rule['allowed_countries'])));
+    } elseif (isset($policy['allowed_countries']) && is_array($policy['allowed_countries'])) {
+        $effective_allowed_countries = array_values(array_filter(array_map(function ($c) {
+            return is_string($c) ? strtoupper(trim($c)) : '';
+        }, $policy['allowed_countries'])));
+    } else {
         $effective_allowed_countries = ['AU'];
     }
 
-    $raw_allowed_physical = (is_array($matched_rule) && isset($matched_rule['allowed_physical_countries']) && is_array($matched_rule['allowed_physical_countries']))
-        ? $matched_rule['allowed_physical_countries']
-        : ((isset($policy['allowed_physical_countries']) && is_array($policy['allowed_physical_countries']) && !empty($policy['allowed_physical_countries']))
-            ? $policy['allowed_physical_countries']
-            : ['*']);
-    $effective_allowed_physical_countries = array_values(array_filter(array_map(function ($c) {
-        return is_string($c) ? strtoupper(trim($c)) : '';
-    }, $raw_allowed_physical)));
-    if (empty($effective_allowed_physical_countries) && !(is_array($matched_rule) && isset($matched_rule['allowed_physical_countries']))) {
+    if (is_array($matched_rule) && isset($matched_rule['allowed_physical_countries']) && is_array($matched_rule['allowed_physical_countries'])) {
+        $effective_allowed_physical_countries = array_values(array_filter(array_map(function ($c) {
+            return is_string($c) ? strtoupper(trim($c)) : '';
+        }, $matched_rule['allowed_physical_countries'])));
+    } elseif (isset($policy['allowed_physical_countries']) && is_array($policy['allowed_physical_countries'])) {
+        $effective_allowed_physical_countries = array_values(array_filter(array_map(function ($c) {
+            return is_string($c) ? strtoupper(trim($c)) : '';
+        }, $policy['allowed_physical_countries'])));
+    } else {
         $effective_allowed_physical_countries = ['*'];
     }
 
@@ -2632,7 +2632,13 @@ function pass23_evaluate_request($request, $policy, $config, $verify_token_fn = 
                 }
                 $country_satisfied = in_array('*', $effective_allowed_countries, true) || in_array($claim_country, $effective_allowed_countries, true);
                 $claim_email_hash = isset($claims['email_policy_hash']) && is_string($claims['email_policy_hash']) ? trim($claims['email_policy_hash']) : null;
-                $email_policy_satisfied = ($effective_email_policy_hash === null || $claim_email_hash === $effective_email_policy_hash);
+                $email_policy_satisfied = (
+                    $effective_email_policy_hash === null ||
+                    (
+                        $effective_email_policy_hash !== '__pass23_conflicting_email_policy__' &&
+                        $claim_email_hash === $effective_email_policy_hash
+                    )
+                );
                 $claim_rms_raw = $claims['records_match_status'] ?? null;
                 $claim_rms = in_array($claim_rms_raw, ['none', 'no_match', 'close_match', 'match'], true) ? $claim_rms_raw : null;
                 if (

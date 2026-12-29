@@ -1410,4 +1410,155 @@ $wp_bio_denied = pass23_evaluate_request([
 assert_same('respond', $wp_bio_denied['action'], 'biometric_only upgrades lite -> standard and rejects lite_sms cookie');
 assert_same(401, $wp_bio_denied['status'], 'biometric_only returns 401 for lite_sms cookie');
 
-echo "All 32 WordPress 23Pass Guard test groups passed!\n";
+// 33. Internal Pentest #3 (HIGH-14 & MED-18): disjoint allowed_countries, explicit empty [] site/rule arrays, and conflicting email_policy_hash fail closed
+$wp_disjoint_policy = [
+    'hostname' => 'shop.example.com.au',
+    'mode' => 'enforce',
+    'route_strategy' => 'protect_listed',
+    'gate_policy' => 'all_traffic',
+    'min_identity_strength' => 'standard',
+    'allowed_countries' => ['AU', 'NZ'],
+    'protected_routes' => [
+        ['pattern' => '/secure/*', 'methods' => [], 'gate_policy' => 'all_traffic', 'allowed_countries' => ['AU'], 'unauth_action' => 'json_401'],
+        ['pattern' => '/secure/vip/*', 'methods' => [], 'gate_policy' => 'all_traffic', 'allowed_countries' => ['NZ'], 'unauth_action' => 'json_401'],
+    ],
+];
+$wp_au_cookie_disjoint = pass23_sign_cookie_value([
+    'sub' => 'u_wp_au_disjoint',
+    'aud' => 'shop.example.com.au',
+    'country' => 'AU',
+    'session_country' => 'AU',
+    'lane' => 'default_id_sms',
+    'strength' => 'standard',
+    'iat' => $config['now'],
+    'exp' => $config['now'] + 3600,
+], $config['secret_key']);
+$wp_disjoint_res = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/secure/vip/panel',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'AU', 'Accept' => 'application/json'],
+    'cookies' => [PASS23_SESSION_COOKIE_NAME => $wp_au_cookie_disjoint],
+], $wp_disjoint_policy, $wp_parity_cfg);
+assert_same('respond', $wp_disjoint_res['action'], 'HIGH-14: disjoint allowed_countries ([AU] vs [NZ]) fails closed and rejects AU cookie');
+assert_same(401, $wp_disjoint_res['status'], 'HIGH-14: disjoint allowed_countries returns 401');
+
+// Site-level explicit empty allowed_physical_countries => [] and invalid-only allowed_countries => ['  '] fail closed
+$wp_empty_phys_policy = [
+    'hostname' => 'shop.example.com.au',
+    'mode' => 'enforce',
+    'route_strategy' => 'protect_listed',
+    'gate_policy' => 'foreign_only',
+    'allowed_physical_countries' => [],
+    'protected_routes' => [
+        ['pattern' => '/geo/*', 'methods' => [], 'gate_policy' => 'foreign_only'],
+        ['pattern' => '/geo/sub/*', 'methods' => [], 'gate_policy' => 'foreign_only'],
+    ],
+];
+$wp_empty_phys_res = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/geo/sub/item',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'AU', 'Accept' => 'application/json'],
+], $wp_empty_phys_policy, $wp_parity_cfg);
+assert_same('respond', $wp_empty_phys_res['action'], 'HIGH-14: site-level allowed_physical_countries=[] fails closed');
+assert_same(403, $wp_empty_phys_res['status'], 'HIGH-14: site-level allowed_physical_countries=[] returns 403');
+$wp_empty_phys_body = json_decode($wp_empty_phys_res['body'], true);
+assert_same('physical_country_not_allowed', $wp_empty_phys_body['error'] ?? null, 'HIGH-14: physical_country_not_allowed error code');
+
+$wp_empty_doc_policy = [
+    'hostname' => 'shop.example.com.au',
+    'mode' => 'enforce',
+    'route_strategy' => 'protect_all',
+    'gate_policy' => 'all_traffic',
+    'allowed_countries' => ['   '],
+];
+$wp_empty_doc_res = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/members/home',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'AU', 'Accept' => 'application/json'],
+    'cookies' => [PASS23_SESSION_COOKIE_NAME => $wp_au_cookie_disjoint],
+], $wp_empty_doc_policy, $wp_parity_cfg);
+assert_same('respond', $wp_empty_doc_res['action'], 'HIGH-14: site-level all-invalid allowed_countries fails closed (never falls back to [AU])');
+assert_same(401, $wp_empty_doc_res['status'], 'HIGH-14: site-level all-invalid allowed_countries returns 401');
+
+// MED-18: Conflicting email_policy_hash across overlapping protected routes fails closed; identical hashes deduplicate cleanly
+$wp_hash_a = str_repeat('a', 64);
+$wp_hash_b = str_repeat('b', 64);
+$wp_email_conflict_policy = [
+    'hostname' => 'shop.example.com.au',
+    'mode' => 'enforce',
+    'route_strategy' => 'protect_listed',
+    'gate_policy' => 'foreign_only',
+    'protected_routes' => [
+        ['pattern' => '/docs/*', 'methods' => [], 'gate_policy' => 'foreign_only', 'email_policy_hash' => $wp_hash_a, 'unauth_action' => 'json_401'],
+        ['pattern' => '/docs/fin/*', 'methods' => [], 'gate_policy' => 'foreign_only', 'email_policy_hash' => $wp_hash_b, 'unauth_action' => 'json_401'],
+        ['pattern' => '/docs/same/*', 'methods' => [], 'gate_policy' => 'foreign_only', 'email_policy_hash' => $wp_hash_a, 'unauth_action' => 'json_401'],
+    ],
+];
+$wp_merged_conflict = pass23_merge_protected_route_rules([
+    $wp_email_conflict_policy['protected_routes'][0],
+    $wp_email_conflict_policy['protected_routes'][1],
+], $wp_email_conflict_policy);
+assert_same('__pass23_conflicting_email_policy__', $wp_merged_conflict['email_policy_hash'], 'MED-18: conflicting email_policy_hash sets unsatisfiable sentinel');
+
+$wp_cookie_hash_a = pass23_sign_cookie_value([
+    'sub' => 'u_wp_em_a',
+    'aud' => 'shop.example.com.au',
+    'country' => 'AU',
+    'session_country' => 'AU',
+    'lane' => 'default_id_sms',
+    'strength' => 'standard',
+    'email_policy_hash' => $wp_hash_a,
+    'iat' => $config['now'],
+    'exp' => $config['now'] + 3600,
+], $config['secret_key']);
+$wp_cookie_hash_b = pass23_sign_cookie_value([
+    'sub' => 'u_wp_em_b',
+    'aud' => 'shop.example.com.au',
+    'country' => 'AU',
+    'session_country' => 'AU',
+    'lane' => 'default_id_sms',
+    'strength' => 'standard',
+    'email_policy_hash' => $wp_hash_b,
+    'iat' => $config['now'],
+    'exp' => $config['now'] + 3600,
+], $config['secret_key']);
+
+$wp_conflict_a = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/docs/fin/q4',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'AU', 'Accept' => 'application/json'],
+    'cookies' => [PASS23_SESSION_COOKIE_NAME => $wp_cookie_hash_a],
+], $wp_email_conflict_policy, $wp_parity_cfg);
+assert_same('respond', $wp_conflict_a['action'], 'MED-18: conflicting email_policy_hash rejects hash A cookie');
+assert_same(401, $wp_conflict_a['status'], 'MED-18: conflicting email_policy_hash returns 401 for hash A');
+
+$wp_conflict_b = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/docs/fin/q4',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'AU', 'Accept' => 'application/json'],
+    'cookies' => [PASS23_SESSION_COOKIE_NAME => $wp_cookie_hash_b],
+], $wp_email_conflict_policy, $wp_parity_cfg);
+assert_same('respond', $wp_conflict_b['action'], 'MED-18: conflicting email_policy_hash rejects hash B cookie');
+assert_same(401, $wp_conflict_b['status'], 'MED-18: conflicting email_policy_hash returns 401 for hash B');
+
+$wp_same_ok = pass23_evaluate_request([
+    'method' => 'GET',
+    'path' => '/docs/same/memo',
+    'scheme' => 'https',
+    'host' => 'shop.example.com.au',
+    'headers' => ['CF-IPCountry' => 'AU', 'Accept' => 'application/json'],
+    'cookies' => [PASS23_SESSION_COOKIE_NAME => $wp_cookie_hash_a],
+], $wp_email_conflict_policy, $wp_parity_cfg);
+assert_same('allow', $wp_same_ok['action'], 'MED-18: identical overlapping email_policy_hash deduplicates cleanly and allows matching cookie');
+
+echo "All 33 WordPress 23Pass Guard test groups passed!\n";
